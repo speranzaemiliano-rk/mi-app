@@ -293,6 +293,14 @@
   .chip.hecho{border-color:rgba(26,127,55,.3);color:var(--listo);background:var(--listo-bg);cursor:default}
   .chip.foto{border-color:rgba(0,113,227,.3);color:var(--acento);background:var(--acento-pale)}
   .chip.vacio{color:var(--text-3);border-style:dashed}
+  /* Comentario del propietario sobre una tarea (revisión de la entrega). */
+  .chip.com{border-color:rgba(0,113,227,.3);color:var(--acento);background:var(--acento-pale)}
+  .item-com{margin:5px 0 0;padding:6px 9px;border-left:3px solid var(--acento);background:var(--acento-pale);
+    border-radius:0 6px 6px 0;font-size:12.5px;line-height:1.4;white-space:pre-wrap;cursor:pointer;word-break:break-word}
+  .sub-tabs{display:flex;gap:6px;margin:0 0 10px}
+  .rev-cp{margin:10px 0 6px}
+  .rev-cp .campo{margin:4px 0 0;min-height:70px}
+  .t-com{font-size:11px;color:var(--acento);margin-top:3px}
   .miniaturas{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
   .mini{width:62px;height:62px;border-radius:var(--radius-sm);object-fit:cover;border:1px solid var(--border);
         background:var(--surface-2);cursor:pointer;display:block}
@@ -946,6 +954,8 @@
     if (v.ccf) e.ccf = String(v.ccf);
     if (v.ccq) e.ccq = String(v.ccq);
     if (v.ccn) e.ccn = String(v.ccn);
+    // Comentarios del propietario de la unidad (revisión de la entrega de posesiones).
+    if (v.cp)  e.cp  = String(v.cp);
     // Limpieza final hecha. Sólo se guarda cuando es verdad: así un registro
     // viejo (sin el campo) se lee igual que uno destildado.
     if (v.limpieza) {
@@ -967,6 +977,9 @@
     // pregunta que importa después es "¿quién controló esto?".
     if (v.por) i.por = String(v.por);
     if (v.cuando) i.cuando = Number(v.cuando) || 0;
+    // Lo que dijo el propietario sobre esta tarea (revisión de la entrega). Sólo
+    // se guarda si hay algo, como `resp`: un ítem viejo se lee igual que uno vacío.
+    if (v.com) i.com = String(v.com);
     return i;
   }
   function normPersona(v){
@@ -1452,18 +1465,8 @@
       return;
     }
 
-    // La solapa de entrega arranca sin nada: en vez del "limpiá los filtros"
-    // ofrece cargar el listado de una, que es lo que se va a querer hacer.
-    if (filtro.vista === "entrega" && !entidadesDe("entrega").length) {
-      cont.innerHTML = '<div class="vacio">Todavía no cargaste los temas de la entrega.<br><br>' +
-        '<button class="bt pri" data-acc="cargarEntrega">Cargar el listado de la obra</button>' +
-        '<div style="margin-top:14px;font-size:13px;line-height:1.5">Son ' +
-        SEMILLA_ENTREGA.reduce(function(n, g){ return n + g[2].length; }, 0) +
-        ' tareas en ' + SEMILLA_ENTREGA.length + ' temas: ' +
-        SEMILLA_ENTREGA.map(function(g){ return esc(g[0]); }).join(" · ") +
-        '.<br>Después les ponés responsable a cada una.</div></div>';
-      return;
-    }
+    // Entrega de posesiones: departamentos (la revisión con cada propietario) y temas generales.
+    if (filtro.vista === "entrega") { pintarEntrega(cont); return; }
 
     var lista = entidadesDe(filtro.vista).filter(pasaFiltro);
     if (!lista.length) {
@@ -1512,7 +1515,7 @@
   /* =========================================================
      5) DETALLE — una unidad, un espacio común o un rubro
   ========================================================= */
-  var detalleAbierto = null;   // { tipo:'ent'|'rubro', id }
+  var detalleAbierto = null;   // { tipo:'ent'|'rubro'|'rev', id }   ('rev' = revisión con el propietario de una unidad)
   var verHechos = true;        // los tildados se siguen viendo, tachados
 
   // El botón físico de "atrás" del celular tiene que cerrar el detalle, no
@@ -1564,11 +1567,16 @@
                (it.cuando ? ' · ' + fechaCorta(it.cuando) : "") + '</span>');
     pie.push('<button class="chip' + (fotos ? " foto" : " vacio") + '" data-acc="fotos">📷' +
              (fotos ? " " + fotos : "") + '</button>');
+    // El botón de comentario sólo aparece en las tareas de la revisión con el propietario (o si ya tienen uno).
+    if (it.rubro === RUBRO_REVISION || it.com)
+      pie.push('<button class="chip' + (it.com ? " com" : " vacio") + '" data-acc="comentario">💬' +
+               (it.com ? "" : " Comentario") + '</button>');
 
     return '<div class="item' + (it.ok ? " ok" : "") + '" data-item="' + esc(iid) + '">' +
       '<button class="tick" data-acc="tick" title="Marcar como hecho">✓</button>' +
       '<div class="item-cuerpo">' +
         '<span class="txt" data-acc="editar">' + esc(it.texto) + '</span>' +
+        (it.com ? '<div class="item-com" data-acc="comentario" title="Editar el comentario">💬 ' + esc(it.com) + '</div>' : "") +
         '<div class="item-pie">' + pie.join("") + '</div>' +
       '</div>' +
       (conRubro ? '<span class="marca" style="color:' + esc(rubroCol(it.rubro)) + '">' + esc(rubroNom(it.rubro)) + '</span>' : "") +
@@ -1659,9 +1667,10 @@
 
   function pintarDetalle(){
     if (!detalleAbierto) return;
-    if (detalleAbierto.tipo === "ent") {
+    if (detalleAbierto.tipo === "ent" || detalleAbierto.tipo === "rev") {
       if (!datos.entidades[detalleAbierto.id] || datos.entidades[detalleAbierto.id].del) return cerrarDetalle();
-      pintarDetalleEntidad(detalleAbierto.id);
+      if (detalleAbierto.tipo === "rev") pintarDetalleRevision(detalleAbierto.id);
+      else pintarDetalleEntidad(detalleAbierto.id);
     } else {
       if (!datos.rubros[detalleAbierto.id]) return cerrarDetalle();
       pintarDetalleRubro(detalleAbierto.id);
@@ -1872,6 +1881,166 @@
     Object.keys(datos.rubros).forEach(function(r){ maxO = Math.max(maxO, datos.rubros[r].orden || 0); });
     datos.rubros[RUBRO_ENTREGA] = { nombre: "Entrega", color: "#6D4BE0", orden: maxO + 1 };
     subir("rubros", RUBRO_ENTREGA, datos.rubros[RUBRO_ENTREGA]);
+  }
+
+  /* ---- Revisión de cada departamento con su propietario ----
+     En «Entrega de posesiones» se recorre cada unidad con el propietario y de ahí salen tareas
+     (pendientes, que se van resolviendo) y comentarios suyos. No es una lista aparte: son
+     ÍTEMS COMUNES de la unidad bajo un rubro propio («Revisión con el propietario»), así heredan
+     tilde, responsable, fotos, aviso por mail y sincronización, cuentan en el semáforo de la
+     unidad y se ven también en «Departamentos», en «Por rubro» y en el informe. Lo que se agrega:
+       · `com` en el ítem: lo que dijo el propietario sobre esa tarea;
+       · `cp` en la entidad: los comentarios generales del propietario de la unidad.
+     (Los dos tienen que estar en normItem / normEnt o se pierden al releer del equipo o de la nube.)
+     Las reglas de Firebase no cambian: son campos nuevos de items / entidades. */
+  var RUBRO_REVISION = "revprop", COLOR_REVISION = "#0F9D8A";
+  var entregaSub = "deptos";   // "deptos" | "temas": abre siempre en los departamentos, no se recuerda
+
+  function _asegurarRubroRevision(){
+    if (datos.rubros[RUBRO_REVISION]) return;
+    var maxO = 0;
+    Object.keys(datos.rubros).forEach(function(r){ maxO = Math.max(maxO, datos.rubros[r].orden || 0); });
+    datos.rubros[RUBRO_REVISION] = { nombre: "Revisión con el propietario", color: COLOR_REVISION, orden: maxO + 1 };
+    subir("rubros", RUBRO_REVISION, datos.rubros[RUBRO_REVISION]);
+  }
+  function itemsRev(eid){
+    return itemsDe(eid).filter(function(i){ return datos.items[i].rubro === RUBRO_REVISION; });
+  }
+
+  // Comentario de una tarea / de una unidad. Vacío = se SACA la clave (normItem / normEnt no copian un vacío:
+  // dejarlo escrito haría que el eco de la nube volviera sin él y pareciera un cambio de otro equipo).
+  function ponerComentarioItem(iid, txt){
+    var it = datos.items[iid]; if (!it) return;
+    txt = String(txt || "").trim();
+    if (txt) { if (txt !== (it.com || "")) tocarItem(iid, { com: txt }); return; }
+    if (!it.com) return;
+    delete it.com; subir("items", iid, it);
+  }
+  function ponerComentarioEnt(eid, txt){
+    var e = datos.entidades[eid]; if (!e) return;
+    txt = String(txt || "").trim();
+    if (txt) { if (txt !== (e.cp || "")) tocarEnt(eid, { cp: txt }); return; }
+    if (!e.cp) return;
+    delete e.cp; subir("entidades", eid, e);
+  }
+
+  function modalComentarioItem(iid){
+    var it = datos.items[iid]; if (!it) return;
+    var e = datos.entidades[it.ent];
+    abrirModal('<h2>Comentario del propietario</h2>' +
+      '<div class="ayuda">' + esc((e ? e.nombre + " · " : "") + it.texto) + '</div>' +
+      '<textarea class="campo" id="mCom" rows="4" placeholder="Qué dijo el propietario sobre esto">' + esc(it.com || "") + '</textarea>' +
+      '<button class="bfull" id="mGuardar">Guardar</button>' +
+      (it.com ? '<button class="bfull sec malo" id="mQuitar">Quitar el comentario</button>' : ""));
+    $("mCom").focus();
+    $("mGuardar").addEventListener("click", function(){
+      ponerComentarioItem(iid, $("mCom").value);
+      cerrarModal(); render(); toast("Comentario guardado");
+    });
+    if ($("mQuitar")) $("mQuitar").addEventListener("click", function(){
+      ponerComentarioItem(iid, ""); cerrarModal(); render(); toast("Comentario quitado");
+    });
+  }
+
+  // Tarjeta de un departamento en «Entrega de posesiones»: cuenta SÓLO las tareas de la revisión.
+  function tarjetaRevision(eid){
+    var e = datos.entidades[eid], ids = itemsRev(eid), n = cuentaDe(ids);
+    var coms = !!e.cp || ids.some(function(i){ return datos.items[i].com; });
+    var sv = !n.total ? "vacia" : (n.pend ? sevDe(n.pend) : "listo"), s = SEV[sv];
+    var pct = n.total ? Math.round(n.ok * 100 / n.total) : 0;
+    var txt = !n.total ? "Sin tareas" : (n.pend ? n.ok + " de " + n.total + " resueltas" : "Todo resuelto");
+    return '<div class="tarjeta" data-rev="' + esc(eid) + '" style="--sv:' + s.color + ';--sv-bg:' + s.bg + '">' +
+      '<div class="t-cab">' +
+        '<div class="t-izq">' +
+          '<div class="t-nom">' + esc(e.nombre) + '</div>' +
+          '<div class="t-sub">' +
+            (e.piso ? '<span class="t-piso">Piso ' + esc(e.piso) + '</span>' : "") +
+            '<span class="pila">' + esc(txt) + '</span>' +
+          '</div>' +
+          (coms ? '<div class="t-com">💬 con comentarios del propietario</div>' : "") +
+        '</div>' +
+        '<div class="t-num"><b>' + n.pend + '</b><span>' + (n.pend === 1 ? "pendiente" : "pendientes") + '</span></div>' +
+        '<span class="t-flecha">›</span>' +
+      '</div>' +
+      '<div class="t-barra"><i style="width:' + pct + '%"></i></div>' +
+    '</div>';
+  }
+
+  function cuerpoRevision(){
+    var unidades = entidadesDe("unidad");
+    if (!unidades.length)
+      return '<div class="vacio">Todavía no hay departamentos cargados.<br>Se cargan en la solapa «Departamentos».</div>';
+    var tot = 0, pend = 0, conTareas = 0, conCom = 0;
+    unidades.forEach(function(eid){
+      var ids = itemsRev(eid), n = cuentaDe(ids);
+      tot += n.total; pend += n.pend;
+      if (n.total) conTareas++;
+      if (datos.entidades[eid].cp || ids.some(function(i){ return datos.items[i].com; })) conCom++;
+    });
+    var h = ['<div class="res-nota" id="revResumen">' + conTareas + ' de ' + unidades.length +
+      (unidades.length === 1 ? ' departamento' : ' departamentos') + ' con tareas de la revisión · <b>' + pend +
+      '</b> ' + (pend === 1 ? 'pendiente' : 'pendientes') + ' · ' + (tot - pend) + ((tot - pend) === 1 ? ' resuelta' : ' resueltas') +
+      (conCom ? ' · ' + conCom + ' con comentarios' : '') +
+      '.<br>Tocá un departamento para cargar lo que surja de la revisión con el propietario.</div>'];
+    var pisoActual = null;
+    unidades.forEach(function(eid){
+      var p = datos.entidades[eid].piso || "";
+      if (p !== pisoActual) { pisoActual = p; h.push('<div class="grupo">' + (p ? "Piso " + esc(p) : "Sin piso") + '</div>'); }
+      h.push(tarjetaRevision(eid));
+    });
+    return h.join("");
+  }
+
+  function pintarEntrega(cont){
+    var sub = entregaSub === "temas" ? "temas" : "deptos";
+    var cab = '<div class="sub-tabs">' +
+      '<button class="bt' + (sub === "deptos" ? " pri" : "") + '" data-acc="entregaSub" data-sub="deptos">Departamentos</button>' +
+      '<button class="bt' + (sub === "temas" ? " pri" : "") + '" data-acc="entregaSub" data-sub="temas">Temas generales</button></div>';
+    // Los filtros de arriba están escondidos en esta solapa: en los departamentos no se aplican (se vería «filtrado» sin saber por qué).
+    if (sub === "deptos") { cont.innerHTML = cab + cuerpoRevision(); return; }
+
+    // Temas generales. Arrancan sin nada: en vez del "limpiá los filtros" se ofrece cargar el listado de una.
+    if (!entidadesDe("entrega").length) {
+      cont.innerHTML = cab + '<div class="vacio">Todavía no cargaste los temas de la entrega.<br><br>' +
+        '<button class="bt pri" data-acc="cargarEntrega">Cargar el listado de la obra</button>' +
+        '<div style="margin-top:14px;font-size:13px;line-height:1.5">Son ' +
+        SEMILLA_ENTREGA.reduce(function(n, g){ return n + g[2].length; }, 0) +
+        ' tareas en ' + SEMILLA_ENTREGA.length + ' temas: ' +
+        SEMILLA_ENTREGA.map(function(g){ return esc(g[0]); }).join(" · ") +
+        '.<br>Después les ponés responsable a cada una.</div></div>';
+      return;
+    }
+    var lista = entidadesDe("entrega").filter(pasaFiltro);
+    cont.innerHTML = cab + (lista.length ? lista.map(tarjetaEntidad).join("") :
+      '<div class="vacio">No hay temas que cumplan el filtro.<br>' +
+      '<button class="bt" style="margin-top:12px" data-acc="limpiar">Limpiar filtros</button></div>');
+  }
+
+  // Panel de UNA unidad en la revisión: comentarios del propietario + sus tareas.
+  function pintarDetalleRevision(eid){
+    var e = datos.entidades[eid], ids = itemsRev(eid), n = cuentaDe(ids);
+    $("dTitulo").textContent = (e.icono ? e.icono + " " : "") + e.nombre;
+    $("dSub").textContent = "Revisión con el propietario · " +
+      (ids.length ? n.pend + " de " + n.total + " pendientes" : "sin tareas cargadas");
+    var h = ['<div class="d-acciones">' +
+      '<button class="bt pri" data-acc="nuevoItem" data-rubro="' + RUBRO_REVISION + '">+ Tarea</button>' +
+      '<button class="bt" data-acc="verHechos">' + (verHechos ? "Ocultar hechas" : "Ver hechas") + '</button>' +
+      '<button class="bt" data-acc="fotosEnt">📷 ' + fotosDeEntidad(eid).length + '</button>' +
+      '<button class="bt" data-acc="verUnidad">Ver toda la unidad</button>' +
+    '</div>'];
+    h.push('<div class="rev-cp"><label class="ayuda" for="dCP">Comentarios del propietario</label>' +
+      '<textarea class="campo" id="dCP" data-cp="' + esc(eid) + '" rows="3" ' +
+      'placeholder="Lo que dijo en la revisión, lo que se acordó, lo que pidió…">' + esc(e.cp || "") + '</textarea></div>');
+    var vis = ids.filter(function(i){ return verHechos || !datos.items[i].ok; });
+    var color = (datos.rubros[RUBRO_REVISION] || {}).color || COLOR_REVISION;
+    h.push('<div class="r-bloque" style="--rc:' + esc(color) + '">' +
+      '<div class="r-cab"><span class="nom">Tareas de la revisión</span><span class="cuenta">' + n.pend + '/' + n.total + '</span></div>' +
+      (vis.length ? vis.map(function(i){ return filaItem(i, false); }).join("")
+        : '<div class="res-nota" style="margin:10px 2px">' + (ids.length
+            ? 'Todas las tareas están resueltas ✓'
+            : 'Todavía no hay tareas. Tocá «+ Tarea» y cargá lo que surja de la revisión con el propietario.') + '</div>') +
+    '</div>');
+    $("dCuerpo").innerHTML = h.join("");
   }
 
   function cargarListadoEntrega(){
@@ -3034,6 +3203,8 @@
     // El botón de cargar el listado vive en el estado vacío de la lista, no en
     // la barra de acciones, así que su click entra por acá.
     if (e.target.closest('[data-acc="cargarEntrega"]')) { cargarListadoEntrega(); return; }
+    var sub = e.target.closest('[data-acc="entregaSub"]');
+    if (sub) { entregaSub = sub.getAttribute("data-sub") === "temas" ? "temas" : "deptos"; pintarAcciones(); pintarLista(); return; }
     if (e.target.closest('[data-acc="limpiar"]')) {
       filtro.sev = "todas"; filtro.rubros = []; filtro.texto = ""; $("buscar").value = "";
       Array.prototype.forEach.call($("filaEstado").querySelectorAll(".fbtn"), function(x, i){
@@ -3042,11 +3213,20 @@
       marcarFiltros(); render(); return;
     }
     var t = e.target.closest(".tarjeta, .celda, .esp-fila"); if (!t) return;
-    if (t.getAttribute("data-ent")) abrirDetalle("ent", t.getAttribute("data-ent"));
+    if (t.getAttribute("data-rev")) abrirDetalle("rev", t.getAttribute("data-rev"));
+    else if (t.getAttribute("data-ent")) abrirDetalle("ent", t.getAttribute("data-ent"));
     else abrirDetalle("rubro", t.getAttribute("data-rubro"));
   });
 
   $("btnVolver").addEventListener("click", cerrarDetalle);
+
+  // Comentarios del propietario de la unidad (textarea del panel de revisión): se guardan al salir del campo.
+  $("dCuerpo").addEventListener("change", function(e){
+    var eid = e.target && e.target.getAttribute && e.target.getAttribute("data-cp");
+    if (!eid) return;
+    ponerComentarioEnt(eid, e.target.value);
+    pedirRender();   // actualiza la tarjeta de la lista (el 💬) sin pisar el foco
+  });
 
   $("dCuerpo").addEventListener("click", function(e){
     var b = e.target.closest("[data-acc]"); if (!b) return;
@@ -3088,7 +3268,13 @@
       }});
       return;
     }
-    if (acc === "nuevoItem") { modalNuevoItem(det.id, b.getAttribute("data-rubro")); return; }
+    if (acc === "comentario" && iid) { modalComentarioItem(iid); return; }
+    if (acc === "verUnidad") { abrirDetalle("ent", det.id); return; }
+    if (acc === "nuevoItem") {
+      var rid0 = b.getAttribute("data-rubro");
+      if (rid0 === RUBRO_REVISION) _asegurarRubroRevision();   // el rubro se crea la primera vez que se carga una tarea de la revisión
+      modalNuevoItem(det.id, rid0); return;
+    }
     if (acc === "nuevoRubro") { modalNuevoRubro(det.id); return; }
     if (acc === "verHechos") { verHechos = !verHechos; pintarDetalle(); return; }
     if (acc === "compartir") { modalCompartir(det.tipo, det.id); return; }
@@ -3113,7 +3299,7 @@
     var h = [];
     if (filtro.vista === "unidad")      h.push('<button class="bt pri" data-acc="nuevaUnidad">+ Unidad</button>');
     else if (filtro.vista === "comun")  h.push('<button class="bt pri" data-acc="nuevoEspacio">+ Espacio</button>');
-    else if (filtro.vista === "entrega") h.push('<button class="bt pri" data-acc="nuevoTema">+ Tema</button>');
+    else if (filtro.vista === "entrega" && entregaSub === "temas") h.push('<button class="bt pri" data-acc="nuevoTema">+ Tema</button>');
     h.push('<button class="bt" data-acc="foto">📷 Foto</button>');
     h.push('<button class="bt" data-acc="avisar">✉️ Avisar</button>');
     h.push('<button class="bt" data-acc="informe">Informe</button>');
