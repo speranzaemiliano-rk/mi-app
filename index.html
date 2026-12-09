@@ -931,6 +931,13 @@
             align-items: center;
             gap: 4px;
         }
+        /* «↻ Hoy» (v601): en pantallas medianas y chicas queda sólo el ícono y se esconde el rótulo «USD/ARS» del chip, para que la barra no desborde
+           (con el texto entero se salía de pantalla entre 540–605, 780–838 y 905–975 px). */
+        #btnTcHoy { padding-left: 8px; padding-right: 8px; }
+        @media (max-width: 1100px) {
+            #btnTcHoy .tc-hoy-txt { display: none; }
+            .tc-label { display: none; }
+        }
         .tc-edit-group input {
             width: 100px;
             padding: 6px 10px;
@@ -3721,7 +3728,7 @@
             </div>
             <div id="atajosModulos"></div>
             <button class="btn-logout" onclick="cerrarSesion()">Cerrar sesión</button>
-            <div id="appVersion" style="margin-top:8px;font-size:11px;color:var(--text-3);text-align:center;letter-spacing:.3px;">v600</div>
+            <div id="appVersion" style="margin-top:8px;font-size:11px;color:var(--text-3);text-align:center;letter-spacing:.3px;">v601</div>
         </div>
     </nav>
 
@@ -3733,7 +3740,7 @@
                 <span></span><span></span><span></span>
             </button>
             <div class="topbar-title" id="topbarTitle">Presupuestos y Pagos</div>
-            <span id="topbarEmpresaChip" onclick="mostrarTab('Home')" title="Ir al inicio" style="display:none;cursor:pointer;align-items:center;gap:5px;background:rgba(0,113,227,.13);border:1px solid rgba(0,113,227,.35);color:rgba(0,113,227,.95);border-radius:20px;padding:3px 10px;font-size:11px;font-weight:600;letter-spacing:.03em;white-space:nowrap;max-width:200px;overflow:hidden;text-overflow:ellipsis;flex-shrink:0;"></span>
+            <span id="topbarEmpresaChip" onclick="mostrarTab('Home')" title="Ir al inicio" style="display:none;cursor:pointer;align-items:center;gap:5px;background:rgba(0,113,227,.13);border:1px solid rgba(0,113,227,.35);color:rgba(0,113,227,.95);border-radius:20px;padding:3px 10px;font-size:11px;font-weight:600;letter-spacing:.03em;white-space:nowrap;max-width:200px;overflow:hidden;text-overflow:ellipsis;flex-shrink:1;min-width:48px;"></span>
             <div class="global-search-wrap" id="globalSearchWrap">
                 <span class="global-search-icon">🔎</span>
                 <input type="text" id="globalSearchInput" class="global-search-input" placeholder="Buscar en todo el sistema…" autocomplete="off" oninput="onGlobalSearchInput()" onkeydown="onGlobalSearchKeydown(event)" onfocus="onGlobalSearchInput()">
@@ -3749,6 +3756,7 @@
                 <div class="tc-edit-group" id="exchangeInputGroup">
                     <input type="number" id="exchangeRateInput" placeholder="Tipo de cambio" step="0.01" min="0" style="width:110px;">
                     <button class="btn btn-outline btn-sm" onclick="actualizarTipoCambio()">✓</button>
+                    <button class="btn btn-outline btn-sm" id="btnTcHoy" onclick="actualizarTipoCambioHoy()" title="Traer el dólar blue de hoy (venta)" aria-label="Traer el dólar blue de hoy">↻<span class="tc-hoy-txt"> Hoy</span></button>
                 </div>
                 <div class="readonly-badge" id="badgeSoloLectura">🔒 Solo lectura</div>
             </div>
@@ -8066,7 +8074,7 @@
     let chartPayment = null;
     let chartProveedores = null;
     let exchangeRate = 950;
-    let tcInicializado = false;
+    let REF_TC_INFO = null;
     let datosInicializado = false;
     // Los nodos pesados (comprobantes y vencimientos, con los PDF adjuntos) se
     // enganchan después de lo liviano: estas banderas distinguen "todavía no llegó"
@@ -8104,7 +8112,7 @@
         if (chip) {
             if (empresaActual) {
                 chip.textContent = empresaActual.nombre + (proyectoActual ? ' · ' + proyectoActual.nombre : '');
-                chip.style.display = 'inline-flex';
+                chip.style.display = 'block';   // block y no inline-flex: así `text-overflow:ellipsis` corta con «…» cuando la barra no alcanza (el botón «↻ Hoy» se salía de pantalla)
             } else {
                 chip.style.display = 'none';
             }
@@ -8123,6 +8131,8 @@
         REF_CAC      = db.ref(base + '/indiceCAC');
         REF_DOCS     = db.ref(base + '/documentos');
         REF_TC       = db.ref(base + '/tipoCambio');
+        REF_TC_INFO  = db.ref(base + '/tipoCambioInfo');   // de dónde salió el dólar y de qué día (ver «TIPO DE CAMBIO»)
+        _tcInfo      = null;                               // el origen del proyecto anterior no vale para éste (el tooltip lo mostraría hasta que llegue el nuevo)
         REF_FACTURAS = db.ref(base + '/facturas');
         REF_CAJA     = db.ref(base + '/caja');
         REF_INGRESOS = db.ref(base + '/ingresos');
@@ -8606,27 +8616,110 @@
     const DATOS_EJEMPLO = [];
 
     // ===================== TIPO DE CAMBIO =====================
-    async function cargarTipoCambio() {
+    // El dólar del proyecto vive en <base>/tipoCambio (un número) y de dónde salió en <base>/tipoCambioInfo = {fecha:'AAAA-MM-DD', origen:'auto'|'manual'}.
+    // ⚠️ Antes el dólar blue sólo se bajaba si el proyecto NO tenía ninguno guardado: una vez cargado quedaba congelado para siempre y el
+    // «≈ USD … (dólar hoy)» de Ventas y las conversiones usaban un valor viejo. Ahora la PRIMERA vez que alguien con permiso de edición abre el
+    // proyecto en el día se trae el de hoy (`cargarTipoCambio()`); lo que se cargue a mano rige ese día, y el botón «↻ Hoy» lo trae cuando se quiera.
+    var _tcInfo = null;
+    var _tcChequeoDia = '';   // último día en que esta pestaña revisó si hacía falta actualizar (para no repetir la consulta en cada foco)
+
+    async function _tcTraerBlue() {
+        var ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+        var t = ctl ? setTimeout(function () { ctl.abort(); }, 10000) : null;   // sin tope un pedido colgado dejaba el botón esperando para siempre
         try {
-            const response = await fetch('https://dolarapi.com/v1/dolares/blue');
-            const data = await response.json();
-            const venta = data.venta || data.compra;
-            if (venta > 0 && !tcInicializado) {
-                exchangeRate = venta;
+            var response = await fetch('https://dolarapi.com/v1/dolares/blue', ctl ? { signal: ctl.signal } : undefined);
+            if (!response.ok) return 0;
+            var data = await response.json();
+            var venta = Number(data && (data.venta || data.compra));
+            return (isFinite(venta) && venta > 0 && venta < 1e7) ? Math.round(venta * 100) / 100 : 0;
+        } catch (e) { return 0; }
+        finally { if (t) clearTimeout(t); }
+    }
+
+    // Guarda dólar y origen juntos (un solo update multi-path: o quedan los dos o ninguno).
+    function _tcGuardar(base, valor, origen) {
+        var info = { fecha: _hoyLocalISO(), origen: origen };
+        _tcInfo = info;
+        return db.ref(base).update({ tipoCambio: valor, tipoCambioInfo: info });
+    }
+
+    // El dólar cambió: se repinta Presupuestos (siempre, como antes) y la pantalla que esté a la vista, que también convierte con exchangeRate
+    // (Ventas «≈ USD … (dólar hoy)», Egresos, Caja…); antes sólo se enteraba Presupuestos y el resto quedaba con el dólar viejo hasta tocar ↻.
+    function _tcRepintar(cambio) {
+        renderizar();
+        if (cambio && _tabActivo !== 'Presupuestos') _repintarTabActivo();
+    }
+
+    // forzar = false: automático al abrir el proyecto (una vez por día, sólo con permiso de edición, la demo conserva su dólar de ejemplo).
+    // forzar = true: el botón «↻ Hoy». Devuelve el valor aplicado o 0 si no se pudo.
+    async function cargarTipoCambio(forzar) {
+        try {
+            if (!REF_TC || !REF_TC_INFO) return 0;
+            var base = getBasePath(), hoy = _hoyLocalISO();
+            if (!puedeEditar) {
+                // Sin permiso de edición no se escribe nada. Sólo, como antes de la v601, si el proyecto no tiene NINGÚN dólar guardado se usa el
+                // de hoy en memoria (si no, quedaría el de arranque, 950, o el del proyecto anterior).
+                if (forzar || window.__RK_DEMO) return 0;
+                if ((await REF_TC.once('value')).val() > 0) return 0;
+                var vl = await _tcTraerBlue();
+                if (!(vl > 0) || getBasePath() !== base) return 0;
+                if ((await REF_TC.once('value')).val() > 0) return 0;   // mientras esperaba alguien lo guardó: manda lo guardado
+                var camL = (vl !== exchangeRate);
+                exchangeRate = vl;
                 actualizarDisplayTipoCambio();
-                if (puedeEditar) REF_TC.set(venta);
-                renderizar();
+                _tcRepintar(camL);
+                return vl;
             }
-        } catch (e) { console.log('No se pudo obtener el dólar blue.'); }
+            if (!forzar) {
+                if (window.__RK_DEMO) return 0;
+                var info = (await REF_TC_INFO.once('value')).val();
+                _tcChequeoDia = hoy;
+                if (info && info.fecha === hoy) return 0;   // hoy ya se actualizó (solo o a mano)
+            }
+            var venta = await _tcTraerBlue();
+            if (!(venta > 0)) return 0;
+            if (getBasePath() !== base) return 0;   // mientras esperaba se cambió de proyecto: no se escribe en el nuevo
+            if (!forzar) {
+                // Mientras esperaba la API alguien pudo cargarlo a mano (o actualizarlo otro editor): lo de hoy no se pisa.
+                var info2 = (await REF_TC_INFO.once('value')).val();
+                if (info2 && info2.fecha === hoy) return 0;
+                if (getBasePath() !== base) return 0;
+            }
+            var cambio = (venta !== exchangeRate);
+            exchangeRate = venta;
+            var g = _tcGuardar(base, venta, 'auto');
+            g.catch(function (e) { console.warn('No se pudo guardar el dólar:', e); });   // si falla después del tope de espera, que no quede como error suelto
+            actualizarDisplayTipoCambio();
+            _tcRepintar(cambio);
+            // Sin conexión con la base el guardado queda pendiente (se confirma solo al volver la red): no se espera más que unos segundos.
+            await Promise.race([g, new Promise(function (r) { setTimeout(r, 8000); })]);
+            return venta;
+        } catch (e) { console.log('No se pudo actualizar el dólar blue.', e); return 0; }
+    }
+
+    // Una pestaña que queda abierta de un día para otro: al volver a ella, si cambió el día, se revisa una vez (sólo si ya hubo una revisión automática).
+    document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible' && _tcChequeoDia && _tcChequeoDia !== _hoyLocalISO()) cargarTipoCambio();
+    });
+
+    async function actualizarTipoCambioHoy() {
+        var btn = document.getElementById('btnTcHoy');
+        var htmlBtn = btn ? btn.innerHTML : '';
+        if (btn) { btn.disabled = true; btn.textContent = '…'; }
+        var v = 0;
+        try { v = await cargarTipoCambio(true); }
+        finally { if (btn) { btn.disabled = false; btn.innerHTML = htmlBtn; } }
+        if (v > 0) alert('✓ Dólar blue de hoy: $' + v.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+        else alert('No se pudo traer el dólar de hoy. Probá de nuevo en un rato o cargalo a mano.');
     }
 
     function actualizarTipoCambio() {
         const nuevoTipo = parseFloat(document.getElementById('exchangeRateInput').value);
         if (nuevoTipo > 0) {
             exchangeRate = nuevoTipo;
-            REF_TC.set(nuevoTipo);
+            _tcGuardar(getBasePath(), nuevoTipo, 'manual').catch(function (e) { console.error('No se pudo guardar el tipo de cambio:', e); });
             actualizarDisplayTipoCambio();
-            renderizar();
+            _tcRepintar(true);
             alert('✓ Tipo de cambio actualizado');
         } else { alert('Ingresá un valor válido'); }
     }
@@ -8634,6 +8727,12 @@
     function actualizarDisplayTipoCambio() {
         document.getElementById('exchangeRateDisplay').textContent = '$' + exchangeRate.toFixed(2);
         document.getElementById('exchangeRateInput').value = exchangeRate.toFixed(2);
+        // De dónde salió y de cuándo es (si no hay dato —proyecto anterior a este cambio— no se dice nada).
+        var chip = document.querySelector('.tc-chip');
+        if (chip) {
+            var inf = _tcInfo, f = inf && /^\d{4}-\d{2}-\d{2}$/.test(inf.fecha || '') ? inf.fecha : '';
+            chip.title = f ? ('Dólar ' + (inf.origen === 'manual' ? 'cargado a mano' : 'blue (venta), automático') + ' el ' + f.split('-').reverse().join('/')) : 'Tipo de cambio del proyecto';
+        }
     }
 
     // ===================== CÁLCULO CAC =====================
@@ -8706,12 +8805,18 @@
         const l1 = REF_TC; l1.on('value', (snap) => {
             const v = snap.val();
             if (v && v > 0) {
+                var cambio = (v !== exchangeRate);
                 exchangeRate = v;
-                tcInicializado = true;
                 actualizarDisplayTipoCambio();
-                renderizar();
+                _tcRepintar(cambio);
             }
         }); activeListeners.push({ref:l1, event:'value'});
+
+        // Origen y día del dólar guardado: sólo para el tooltip del chip (el automático lo decide `cargarTipoCambio` leyéndolo de la base).
+        const l1i = REF_TC_INFO; l1i.on('value', (snap) => {
+            _tcInfo = snap.val() || null;
+            actualizarDisplayTipoCambio();
+        }); activeListeners.push({ref:l1i, event:'value'});
 
         const l2 = REF_GRUPOS; l2.on('value', (snap) => {
             grupos = _colProcesarCarga('grupos', REF_GRUPOS, snap.val());
@@ -14835,11 +14940,17 @@
 
     // ===================== PESTAÑAS =====================
     var _tabActivo='Presupuestos';
+    // Repinta la pantalla que está a la vista (lo usa ↻ y también el cambio del dólar, que no pasa por Presupuestos).
+    function _repintarTabActivo(){
+        try {
+        var map={'Presupuestos':renderizar,'Proveedores':renderProveedores,'CuentaCorriente':renderCuentaCorriente,'Facturas':renderFacturas,'Documentos':renderDocumentos,'ResumenIngresos':renderResumenIngresos,'Ventas':renderVentas,'Alquileres':renderAlquileres,'Servicios':renderServicios,'IngGeneral':renderIngGeneral,'Inversiones':renderAportantes,'Desarrollos':renderDesarrollos,'Metros':renderMetros,'Egresos':renderEgresos,'Pagos':renderPagos,'CajaGeneral':renderCajaGeneral,'EfectivoPesos':renderEfectivoPesos,'EfectivoUSD':renderEfectivoUSD,'CuentasBancarias':renderCuentasBancarias,'Actualizacion':renderActualizacion,'PlanTrabajo':renderPlanTrabajo,'Tesoreria':renderTesoreria};
+        var fn=map[_tabActivo];if(fn)fn();
+        } catch (e) { console.warn('No se pudo repintar «' + _tabActivo + '»:', e); }
+    }
     function refreshTabActivo(){
         var btn=document.getElementById('btnRefresh');
         if(btn){btn.classList.add('spin');setTimeout(function(){btn.classList.remove('spin');},520);}
-        var map={'Presupuestos':renderizar,'Proveedores':renderProveedores,'CuentaCorriente':renderCuentaCorriente,'Facturas':renderFacturas,'Documentos':renderDocumentos,'ResumenIngresos':renderResumenIngresos,'Ventas':renderVentas,'Alquileres':renderAlquileres,'Servicios':renderServicios,'IngGeneral':renderIngGeneral,'Inversiones':renderAportantes,'Desarrollos':renderDesarrollos,'Metros':renderMetros,'Egresos':renderEgresos,'Pagos':renderPagos,'CajaGeneral':renderCajaGeneral,'EfectivoPesos':renderEfectivoPesos,'EfectivoUSD':renderEfectivoUSD,'CuentasBancarias':renderCuentasBancarias,'Actualizacion':renderActualizacion,'PlanTrabajo':renderPlanTrabajo,'Tesoreria':renderTesoreria};
-        var fn=map[_tabActivo];if(fn)fn();
+        _repintarTabActivo();
     }
     // Precarga el filtro "Desde" con 30 días atrás si está vacío — así Caja General,
     // Efectivo (ARS/USD) y Banco arrancan mostrando el último mes en vez de todo el
@@ -17714,7 +17825,7 @@
     // APP_VER es literal: dice qué index.html tenés cargado AHORA (no lo que hay en el servidor).
     // Al arrancar se compara contra el CACHE de sw.js pedido sin caché; si el servidor tiene una
     // versión más nueva, el pie del menú lo avisa en rojo. Bumpear junto con sw.js.
-    var APP_VER = 'v600';
+    var APP_VER = 'v601';
     function _verChequear() {
         var el = document.getElementById('appVersion');
         if (!el) return;
