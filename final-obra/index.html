@@ -1079,8 +1079,8 @@
   function entidadesDe(tipo){
     return vivos(datos.entidades, function(e){ return e.tipo === tipo; }).sort(porOrden(datos.entidades));
   }
-  function rubroNom(rid){ return (datos.rubros[rid] || {}).nombre || rid; }
-  function rubroCol(rid){ return (datos.rubros[rid] || {}).color || "#8a847a"; }
+  function rubroNom(rid){ return (datos.rubros[rid] || {}).nombre || (rid === RUBRO_REVISION ? "Revisión con el propietario" : rid); }
+  function rubroCol(rid){ return (datos.rubros[rid] || {}).color || (rid === RUBRO_REVISION ? COLOR_REVISION : "#8a847a"); }
 
   // Índice ítems por entidad y por rubro. Se rearma en cada pintada:
   // con 800 ítems es instantáneo y evita estados a medio actualizar.
@@ -1569,7 +1569,8 @@
              (fotos ? " " + fotos : "") + '</button>');
     // El botón de comentario sólo aparece en las tareas de la revisión con el propietario (o si ya tienen uno).
     if (it.rubro === RUBRO_REVISION || it.com)
-      pie.push('<button class="chip' + (it.com ? " com" : " vacio") + '" data-acc="comentario">💬' +
+      pie.push('<button class="chip' + (it.com ? " com" : " vacio") + '" data-acc="comentario" aria-label="' +
+               (it.com ? "Editar el comentario del propietario" : "Agregar un comentario del propietario") + '">💬' +
                (it.com ? "" : " Comentario") + '</button>');
 
     return '<div class="item' + (it.ok ? " ok" : "") + '" data-item="' + esc(iid) + '">' +
@@ -1775,6 +1776,8 @@
       '<button class="bfull" id="mGuardar">Agregar</button>');
     var ta = $("mItem"); ta.focus();
     function guardar(){
+      // El rubro de la revisión con el propietario se crea al guardar la primera tarea (no al abrir este cuadro: cancelar dejaba un rubro vacío en la nube).
+      if (rid === RUBRO_REVISION && String(ta.value || "").trim()) _asegurarRubroRevision();
       if (!nuevoItem(eid, rid, ta.value)) { ta.focus(); return; }
       cerrarModal(); render(); toast("Pendiente agregado");
     }
@@ -1897,7 +1900,11 @@
   var entregaSub = "deptos";   // "deptos" | "temas": abre siempre en los departamentos, no se recuerda
 
   function _asegurarRubroRevision(){
-    if (datos.rubros[RUBRO_REVISION]) return;
+    var ya = datos.rubros[RUBRO_REVISION];
+    if (ya) {   // (no debería estar en la papelera —la fusión está vedada—, pero si lo está se lo revive)
+      if (ya.del) { delete ya.del; subir("rubros", RUBRO_REVISION, ya); }
+      return;
+    }
     var maxO = 0;
     Object.keys(datos.rubros).forEach(function(r){ maxO = Math.max(maxO, datos.rubros[r].orden || 0); });
     datos.rubros[RUBRO_REVISION] = { nombre: "Revisión con el propietario", color: COLOR_REVISION, orden: maxO + 1 };
@@ -1907,35 +1914,56 @@
     return itemsDe(eid).filter(function(i){ return datos.items[i].rubro === RUBRO_REVISION; });
   }
 
+  // Si mientras se escribía OTRO equipo cambió el mismo comentario, no se lo pisa: quedan los dos.
+  // base = lo que había al abrir el campo; actual = lo que hay ahora (pudo llegar de la nube mientras se escribía); mio = lo que quedó escrito.
+  /* <unir-comentarios> */
+  function _unirComentarios(base, actual, mio){
+    base = String(base || ""); actual = String(actual || ""); mio = String(mio || "").trim();
+    if (actual === base || actual === mio) return mio;   // nadie más lo tocó, o ya dice lo mismo
+    if (mio === base) return actual;                     // yo no cambié nada: queda lo del otro equipo
+    if (!mio) return actual;                             // yo lo vacié pero el otro escribió algo: no se lo borro
+    if (!actual) return mio;                             // el otro lo vació y yo escribí
+    if (actual.indexOf(mio) !== -1) return actual;
+    return actual + "\n\n" + mio;                        // los dos escribieron: quedan los dos
+  }
+  /* </unir-comentarios> */
+
   // Comentario de una tarea / de una unidad. Vacío = se SACA la clave (normItem / normEnt no copian un vacío:
   // dejarlo escrito haría que el eco de la nube volviera sin él y pareciera un cambio de otro equipo).
-  function ponerComentarioItem(iid, txt){
-    var it = datos.items[iid]; if (!it) return;
-    txt = String(txt || "").trim();
-    if (txt) { if (txt !== (it.com || "")) tocarItem(iid, { com: txt }); return; }
-    if (!it.com) return;
-    delete it.com; subir("items", iid, it);
+  // Con `base` (lo que había al abrir el campo) se unen los cambios de otro equipo; devuelve true si hubo que unirlos.
+  function ponerComentarioItem(iid, txt, base){
+    var it = datos.items[iid]; if (!it) return false;
+    var mio = String(txt || "").trim();
+    var res = base === undefined ? mio : _unirComentarios(base, it.com, mio);
+    var unido = res !== mio && res !== (it.com || "");
+    if (res) { if (res !== (it.com || "")) tocarItem(iid, { com: res }); }
+    else if (it.com) { delete it.com; subir("items", iid, it); }
+    return unido;
   }
-  function ponerComentarioEnt(eid, txt){
-    var e = datos.entidades[eid]; if (!e) return;
-    txt = String(txt || "").trim();
-    if (txt) { if (txt !== (e.cp || "")) tocarEnt(eid, { cp: txt }); return; }
-    if (!e.cp) return;
-    delete e.cp; subir("entidades", eid, e);
+  function ponerComentarioEnt(eid, txt, base){
+    var e = datos.entidades[eid]; if (!e) return false;
+    var mio = String(txt || "").trim();
+    var res = base === undefined ? mio : _unirComentarios(base, e.cp, mio);
+    var unido = res !== mio && res !== (e.cp || "");
+    if (res) { if (res !== (e.cp || "")) tocarEnt(eid, { cp: res }); }
+    else if (e.cp) { delete e.cp; subir("entidades", eid, e); }
+    return unido;
   }
 
   function modalComentarioItem(iid){
     var it = datos.items[iid]; if (!it) return;
     var e = datos.entidades[it.ent];
+    var base = it.com || "";   // lo que había al abrir: si otro equipo lo cambia mientras tanto, se unen (no se pisa)
     abrirModal('<h2>Comentario del propietario</h2>' +
       '<div class="ayuda">' + esc((e ? e.nombre + " · " : "") + it.texto) + '</div>' +
-      '<textarea class="campo" id="mCom" rows="4" placeholder="Qué dijo el propietario sobre esto">' + esc(it.com || "") + '</textarea>' +
+      '<textarea class="campo" id="mCom" rows="4" aria-label="Comentario del propietario sobre esta tarea" placeholder="Qué dijo el propietario sobre esto">' + esc(it.com || "") + '</textarea>' +
       '<button class="bfull" id="mGuardar">Guardar</button>' +
       (it.com ? '<button class="bfull sec malo" id="mQuitar">Quitar el comentario</button>' : ""));
     $("mCom").focus();
     $("mGuardar").addEventListener("click", function(){
-      ponerComentarioItem(iid, $("mCom").value);
-      cerrarModal(); render(); toast("Comentario guardado");
+      var unido = ponerComentarioItem(iid, $("mCom").value, base);
+      cerrarModal(); render();
+      toast(unido ? "Otro equipo también había comentado: quedaron los dos" : "Comentario guardado");
     });
     if ($("mQuitar")) $("mQuitar").addEventListener("click", function(){
       ponerComentarioItem(iid, ""); cerrarModal(); render(); toast("Comentario quitado");
@@ -1994,8 +2022,8 @@
   function pintarEntrega(cont){
     var sub = entregaSub === "temas" ? "temas" : "deptos";
     var cab = '<div class="sub-tabs">' +
-      '<button class="bt' + (sub === "deptos" ? " pri" : "") + '" data-acc="entregaSub" data-sub="deptos">Departamentos</button>' +
-      '<button class="bt' + (sub === "temas" ? " pri" : "") + '" data-acc="entregaSub" data-sub="temas">Temas generales</button></div>';
+      '<button class="bt' + (sub === "deptos" ? " pri" : "") + '" data-acc="entregaSub" data-sub="deptos" aria-pressed="' + (sub === "deptos") + '">Departamentos</button>' +
+      '<button class="bt' + (sub === "temas" ? " pri" : "") + '" data-acc="entregaSub" data-sub="temas" aria-pressed="' + (sub === "temas") + '">Temas generales</button></div>';
     // Los filtros de arriba están escondidos en esta solapa: en los departamentos no se aplican (se vería «filtrado» sin saber por qué).
     if (sub === "deptos") { cont.innerHTML = cab + cuerpoRevision(); return; }
 
@@ -2029,7 +2057,7 @@
       '<button class="bt" data-acc="verUnidad">Ver toda la unidad</button>' +
     '</div>'];
     h.push('<div class="rev-cp"><label class="ayuda" for="dCP">Comentarios del propietario</label>' +
-      '<textarea class="campo" id="dCP" data-cp="' + esc(eid) + '" rows="3" ' +
+      '<textarea class="campo" id="dCP" data-cp="' + esc(eid) + '" data-base="' + esc(e.cp || "") + '" rows="3" ' +
       'placeholder="Lo que dijo en la revisión, lo que se acordó, lo que pidió…">' + esc(e.cp || "") + '</textarea></div>');
     var vis = ids.filter(function(i){ return verHechos || !datos.items[i].ok; });
     var color = (datos.rubros[RUBRO_REVISION] || {}).color || COLOR_REVISION;
@@ -2146,6 +2174,9 @@
      separados. Esto los mueve de verdad y deja el rubro vacío en la
      papelera, así queda unificado en todas las pantallas y para todos. */
   function _bloqueFusion(rid){
+    // «Entrega de posesiones» busca sus tareas por este rubro: fusionarlo las haría desaparecer del panel de cada unidad.
+    if (rid === RUBRO_REVISION)
+      return '<div class="ayuda" style="margin-top:18px">Este rubro lo usa «Entrega de posesiones» para las tareas de la revisión con el propietario: no se puede fusionar.</div>';
     var otros = rubrosOrdenados().filter(function(r){ return r !== rid; });
     if (!otros.length) return "";
     var n = (idx.porRubro[rid] || []).length;
@@ -3130,6 +3161,8 @@
   ========================================================= */
   document.querySelector(".tabs").addEventListener("click", function(e){
     var b = e.target.closest(".tab"); if (!b) return;
+    // Entrega de posesiones abre siempre en «Departamentos» (la sub-solapa no se recuerda al ir a otra solapa y volver).
+    if (b.getAttribute("data-vista") === "entrega" && filtro.vista !== "entrega") entregaSub = "deptos";
     filtro.vista = b.getAttribute("data-vista");
     // Salir de Cerraduras las vuelve a tapar: si no, quedaban a la vista al
     // volver, que es lo mismo que no taparlas nunca.
@@ -3204,7 +3237,12 @@
     // la barra de acciones, así que su click entra por acá.
     if (e.target.closest('[data-acc="cargarEntrega"]')) { cargarListadoEntrega(); return; }
     var sub = e.target.closest('[data-acc="entregaSub"]');
-    if (sub) { entregaSub = sub.getAttribute("data-sub") === "temas" ? "temas" : "deptos"; pintarAcciones(); pintarLista(); return; }
+    if (sub) {
+      entregaSub = sub.getAttribute("data-sub") === "temas" ? "temas" : "deptos"; pintarAcciones(); pintarLista();
+      // pintarLista recrea el DOM: el foco vuelve al botón elegido (con teclado o lector de pantalla se perdía en <body>).
+      var nb = $("lista").querySelector('[data-acc="entregaSub"][data-sub="' + entregaSub + '"]'); if (nb) nb.focus();
+      return;
+    }
     if (e.target.closest('[data-acc="limpiar"]')) {
       filtro.sev = "todas"; filtro.rubros = []; filtro.texto = ""; $("buscar").value = "";
       Array.prototype.forEach.call($("filaEstado").querySelectorAll(".fbtn"), function(x, i){
@@ -3224,8 +3262,10 @@
   $("dCuerpo").addEventListener("change", function(e){
     var eid = e.target && e.target.getAttribute && e.target.getAttribute("data-cp");
     if (!eid) return;
-    ponerComentarioEnt(eid, e.target.value);
-    pedirRender();   // actualiza la tarjeta de la lista (el 💬) sin pisar el foco
+    var unido = ponerComentarioEnt(eid, e.target.value, e.target.getAttribute("data-base") || "");
+    e.target.setAttribute("data-base", (datos.entidades[eid] && datos.entidades[eid].cp) || "");
+    if (unido) toast("Otro equipo también había comentado: quedaron los dos");
+    pedirRender();   // actualiza la tarjeta de la lista (el 💬) y, si se unieron, el campo, sin pisar el foco
   });
 
   $("dCuerpo").addEventListener("click", function(e){
@@ -3270,11 +3310,7 @@
     }
     if (acc === "comentario" && iid) { modalComentarioItem(iid); return; }
     if (acc === "verUnidad") { abrirDetalle("ent", det.id); return; }
-    if (acc === "nuevoItem") {
-      var rid0 = b.getAttribute("data-rubro");
-      if (rid0 === RUBRO_REVISION) _asegurarRubroRevision();   // el rubro se crea la primera vez que se carga una tarea de la revisión
-      modalNuevoItem(det.id, rid0); return;
-    }
+    if (acc === "nuevoItem") { modalNuevoItem(det.id, b.getAttribute("data-rubro")); return; }
     if (acc === "nuevoRubro") { modalNuevoRubro(det.id); return; }
     if (acc === "verHechos") { verHechos = !verHechos; pintarDetalle(); return; }
     if (acc === "compartir") { modalCompartir(det.tipo, det.id); return; }
@@ -3321,6 +3357,10 @@
 
   window.addEventListener("popstate", function(){
     histPuesto = false;                       // el estado ya lo sacó el navegador
+    // «Atrás» con el cursor en el campo de comentarios: sin soltar el foco el panel queda oculto con el textarea enfocado,
+    // el comentario no se guarda (el `change` espera al blur) y los repintados quedan esperando para siempre (`escribiendo()`).
+    var act = document.activeElement;
+    if (act && act !== document.body && act.blur && $("detalle").contains(act)) act.blur();
     if (detalleAbierto) { detalleAbierto = null; $("detalle").classList.remove("open"); }
   });
 
@@ -4151,10 +4191,18 @@
       ps.forEach(function(pid){ L.push("  " + pid + "=" + datos.personas[pid].nombre); });
     }
     L.push("PENDIENTES (id|lugar|rubro|texto):");
-    Object.keys(datos.items).forEach(function(iid){
+    // Las tareas de la revisión con el propietario van PRIMERO: son las que se están moviendo ahora, y con el tope de 600 el
+    // asistente no las veía nunca (con los pendientes de obra de la carga inicial ya pasaba de ese tope).
+    var pend = Object.keys(datos.items).filter(function(iid){
       var it = datos.items[iid];
-      if (it.del || it.ok || n >= 600) return;
-      if (!datos.entidades[it.ent] || datos.entidades[it.ent].del) return;
+      return !it.del && !it.ok && datos.entidades[it.ent] && !datos.entidades[it.ent].del;
+    });
+    pend.sort(function(a, b){
+      return (datos.items[b].rubro === RUBRO_REVISION ? 1 : 0) - (datos.items[a].rubro === RUBRO_REVISION ? 1 : 0);
+    });
+    pend.forEach(function(iid){
+      var it = datos.items[iid];
+      if (n >= 600) return;
       L.push("  " + iid + "|" + it.ent + "|" + it.rubro + "|" + it.texto);
       n++;
     });

@@ -1,4 +1,4 @@
-// Planilla de Final de obra → solapa «Entrega de posesiones» con el listado de departamentos (v601 de final-obra).
+// Planilla de Final de obra → solapa «Entrega de posesiones» con el listado de departamentos (final-obra-v26).
 // Se recorre cada unidad con su propietario y de ahí salen tareas (pendientes → hechas) y comentarios: la solapa ahora trae sub-solapa
 // «Departamentos» (por piso, con lo que falta de la revisión de cada uno) y «Temas generales» (lo de siempre). Cada tarea es un ítem común
 // de la unidad bajo el rubro «Revisión con el propietario» (cuenta en el semáforo, se ve en Departamentos y Por rubro) con un comentario
@@ -28,6 +28,7 @@ const b = await chromium.launch({ executablePath: '/opt/pw-browsers/chromium' })
 const c = await b.newContext({ viewport: { width: 1000, height: 900 } });   // (en 420 px los filtros quedan plegados detrás del botón «Filtros»)
 const p = await c.newPage();
 const errores = [], red = [];
+let gemini = null;
 p.on('pageerror', e => errores.push('pageerror: ' + e.message));
 p.on('console', m => { if (m.type() === 'error') errores.push('console.error: ' + m.text().slice(0, 200)); });
 await p.route('**/*', r => {
@@ -39,6 +40,10 @@ await p.route('**/*', r => {
     return r.fulfill({ status: 404, body: '' });
   }
   if (/^data:|^blob:/.test(u)) return r.continue();
+  if (/\/gemini$/.test(u)) {   // el asistente: se captura lo que mandaría y se contesta vacío (sin tocar la red)
+    if (r.request().method() === 'POST') { gemini = JSON.parse(r.request().postData()); return r.fulfill({ status: 200, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ respuesta: 'ok', acciones: [] }) }] } }] }) }); }
+    return r.fulfill({ status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*' }, body: '' });
+  }
   red.push(r.request().method() + ' ' + u);
   return r.abort();
 });
@@ -90,6 +95,14 @@ ok('B1 se abre el panel de la unidad', (await txt('#dTitulo')) === nom1 && /Revi
 ok('B2 tiene «+ Tarea», el campo de comentarios del propietario y avisa que no hay tareas', (await n('#dCuerpo [data-acc="nuevoItem"]')) === 1 && (await n('#dCP')) === 1 && /Todavía no hay tareas/.test(await txt('#dCuerpo')), await txt('#dCuerpo'));
 const antesRubros = await p.evaluate(() => (JSON.parse(localStorage.getItem('finalObra_v1')).rubros || {}).revprop || null);
 ok('B3 el rubro «Revisión con el propietario» no existe hasta cargar la primera tarea', antesRubros === null, JS(antesRubros));
+// abrir «+ Tarea» y cancelar no deja un rubro vacío en la base (se crea al GUARDAR la primera tarea)
+await p.click('#dCuerpo [data-acc="nuevoItem"]');
+await p.waitForSelector('#mItem');
+const cabModal = await txt('#modalContenido .ayuda');
+await p.click('#btnCerrar');
+await p.waitForFunction(() => !document.querySelector('#mItem'));
+const trasCancelar = await p.evaluate(() => (JSON.parse(localStorage.getItem('finalObra_v1')).rubros || {}).revprop || null);
+ok('B3b abrir «+ Tarea» y cancelar no crea el rubro, y el cuadro igual nombra «Revisión con el propietario»', trasCancelar === null && /Revisión con el propietario/.test(cabModal), JS([trasCancelar, cabModal]));
 
 const cargarTarea = async texto => {
   await p.click('#dCuerpo [data-acc="nuevoItem"]');
@@ -169,6 +182,7 @@ await p.waitForSelector('#detalle.open');
 ok('E2 se conservan las tareas, su estado y los comentarios (normItem / normEnt los copian)', (await n('#dCuerpo .item')) === 3 && (await n('#dCuerpo .item.ok')) === 1 && (await n('#dCuerpo .item-com')) === 2 && (await p.evaluate(() => document.getElementById('dCP').value)) === 'Muy conforme con la terraza. Pide que el administrador lo llame el lunes.');
 
 // sacar un comentario no deja claves vacías
+const iidCom = await p.evaluate(() => document.querySelectorAll('#dCuerpo .item')[1].getAttribute('data-item'));
 await p.click('#dCuerpo .item >> nth=1 >> [data-acc="comentario"]');
 await p.waitForSelector('#mQuitar');
 await p.click('#mQuitar');
@@ -176,7 +190,7 @@ await p.waitForFunction(() => !document.querySelector('#mCom'));
 await p.fill('#dCP', '');
 await p.click('#dTitulo'); await p.waitForTimeout(250);
 const stor3 = await guardado();
-ok('E3 quitar un comentario saca la clave (no queda «com»/«cp» vacío)', !Object.values(stor3.items).some(i => 'com' in i && /pidió dos veces/.test(i.com)) && !('cp' in stor3.entidades[eid1]), JS(stor3.entidades[eid1]));
+ok('E3 quitar un comentario saca la clave de ESA tarea (no queda «com»/«cp» vacío)', !('com' in stor3.items[iidCom]) && !('cp' in stor3.entidades[eid1]), JS([stor3.items[iidCom], stor3.entidades[eid1]]));
 ok('E4 el panel ya no muestra ese comentario', (await n('#dCuerpo .item-com')) === 1);
 await p.click('#btnVolver');
 
@@ -197,6 +211,102 @@ await p.click('#dCuerpo [data-acc="verUnidad"]');
 ok('F3 «Ver toda la unidad» abre el detalle completo de esa unidad', (await n('#dCuerpo [data-acc="nuevoRubro"]')) === 1 && /Revisión con el propietario/.test(await txt('#dCuerpo')));
 
 // (el registro del service worker pide sw.js al navegador, no a esta prueba: no hay servidor real y lo avisa en consola)
+// ── G. Retoques de la revisión independiente ───────────────────────────────
+// G1. el comentario general se guarda al salir del campo Y la tarjeta de la lista se entera sin ningún otro repintado
+await p.click('#btnVolver');
+await irEntrega();
+await p.click('.sub-tabs [data-sub="deptos"]');
+const eid2 = await p.evaluate(() => document.querySelectorAll('.tarjeta[data-rev]')[1].getAttribute('data-rev'));
+await p.click('.tarjeta[data-rev="' + eid2 + '"]');
+await p.waitForSelector('#detalle.open');
+await p.fill('#dCP', 'Pidió que lo llamen antes de entrar');
+await p.click('#dTitulo');
+await p.waitForTimeout(700);
+ok('G1 al salir del campo la tarjeta de la lista muestra el 💬 sin otro repintado', (await n('#lista .tarjeta[data-rev="' + eid2 + '"] .t-com')) === 1);
+
+// G2. un comentario sólo en una TAREA (sin comentario general) también marca la tarjeta
+await p.click('#btnVolver');
+const eid3 = await p.evaluate(() => document.querySelectorAll('.tarjeta[data-rev]')[2].getAttribute('data-rev'));
+await p.click('.tarjeta[data-rev="' + eid3 + '"]');
+await p.waitForSelector('#detalle.open');
+await cargarTarea('Cambiar la manija de la ventana');
+await p.click('#dCuerpo .item >> nth=0 >> [data-acc="comentario"]');
+await p.fill('#mCom', 'Dice que se la prometieron para la entrega');
+await p.click('#mGuardar');
+await p.waitForFunction(() => !document.querySelector('#mCom'));
+await p.click('#btnVolver');
+ok('G2 una tarea con comentario (y sin comentario general) marca la tarjeta con el 💬', (await n('#lista .tarjeta[data-rev="' + eid3 + '"] .t-com')) === 1);
+
+// G3. «atrás» del celular con el cursor en el campo: se guarda y no queda un textarea oculto con el foco
+await p.click('.tarjeta[data-rev="' + eid3 + '"]');
+await p.waitForSelector('#detalle.open');
+await p.fill('#dCP', 'Escrito justo antes de tocar atrás');
+await p.goBack();
+await p.waitForFunction(() => !document.querySelector('#detalle.open'));
+await p.waitForTimeout(700);
+const stor4 = await guardado();
+const foco = await p.evaluate(() => document.activeElement && document.activeElement.id);
+ok('G3 «atrás» con el cursor en el campo guarda el comentario y suelta el foco', stor4.entidades[eid3].cp === 'Escrito justo antes de tocar atrás' && foco !== 'dCP', JS([stor4.entidades[eid3].cp, foco]));
+ok('G3b y la tarjeta de la lista ya lo refleja', (await n('#lista .tarjeta[data-rev="' + eid3 + '"] .t-com')) === 1);
+
+// G4. el rubro de la revisión no se puede fusionar (las tareas desaparecerían del panel de cada unidad)
+await p.click('button.tab[data-vista="rubro"]');
+await p.click('.tarjeta[data-rubro="revprop"]');
+await p.waitForSelector('#detalle.open');
+await p.click('#dCuerpo [data-acc="editarRubro"]');
+await p.waitForSelector('#mNom');
+ok('G4 «Editar rubro» de la revisión no ofrece fusionarlo y lo explica', (await n('#mFusionar')) === 0 && /no se puede fusionar/.test(await txt('#modalContenido')), await txt('#modalContenido'));
+await p.click('#btnCerrar');
+await p.click('#btnVolver');
+
+// G5. la sub-solapa vuelve a «Departamentos» al ir a otra solapa y volver (como dice la nota)
+await irEntrega();
+await p.click('.sub-tabs [data-sub="temas"]');
+await p.click('button.tab[data-vista="resumen"]');
+await irEntrega();
+ok('G5 al volver a la solapa abre en «Departamentos»', /Departamentos/.test(await txt('.sub-tabs .bt.pri')) && (await n('.tarjeta[data-rev]')) === nTotal, await txt('.sub-tabs'));
+
+// G6. accesibilidad básica
+const aria = await p.evaluate(() => [...document.querySelectorAll('.sub-tabs [data-acc="entregaSub"]')].map(x => x.getAttribute('aria-pressed')));
+await p.click('.sub-tabs [data-sub="temas"]');
+const focoSub = await p.evaluate(() => document.activeElement && document.activeElement.getAttribute('data-sub'));
+const ariaTemas = await p.evaluate(() => [...document.querySelectorAll('.sub-tabs [data-acc="entregaSub"]')].map(x => x.getAttribute('aria-pressed')));
+await p.click('.sub-tabs [data-sub="deptos"]');
+ok('G6 las sub-solapas dicen cuál está activa (aria-pressed) y el foco queda en la elegida', JS(aria) === JS(['true', 'false']) && JS(ariaTemas) === JS(['false', 'true']) && focoSub === 'temas', JS([aria, ariaTemas, focoSub]));
+await p.click('.tarjeta[data-rev="' + eid3 + '"]');
+await p.waitForSelector('#detalle.open');
+const labels = await p.evaluate(() => ({ chip: document.querySelector('#dCuerpo .chip[data-acc="comentario"]').getAttribute('aria-label'), cp: !!document.querySelector('label[for="dCP"]') }));
+await p.click('#dCuerpo .item >> nth=0 >> [data-acc="comentario"]');
+await p.waitForSelector('#mCom');
+const labelModal = await p.evaluate(() => document.getElementById('mCom').getAttribute('aria-label'));
+await p.click('#btnCerrar');
+ok('G6b el chip 💬, el campo de la unidad y el del comentario de la tarea tienen nombre accesible', /comentario del propietario/i.test(labels.chip) && labels.cp && /propietario/i.test(labelModal), JS([labels, labelModal]));
+await p.click('#btnVolver');
+
+// G7. el asistente ve las tareas de la revisión aunque haya más de 600 pendientes de obra (van primero)
+await p.evaluate(() => { window.firebase = { auth: () => ({ currentUser: { getIdToken: () => Promise.resolve('tok') } }) }; });
+await p.click('#btnAsis');
+await p.fill('#asisTexto', 'en la 101 ya cambiaron el picaporte');
+await p.click('#asisEnviar');
+await p.waitForTimeout(900);
+const ctx = gemini ? gemini.body.contents[0].parts[0].text : '';
+const lineas = ctx.split('\n');
+const iPend = lineas.findIndex(l => /^PENDIENTES/.test(l));
+const pend = lineas.slice(iPend + 1).filter(l => /^  /.test(l) && l.includes('|'));
+const conRev = pend.filter(l => /\|revprop\|/.test(l)).length;
+ok('G7 el asistente recibe las tareas de la revisión (primeras de la lista, con el tope de 600)', !!gemini && pend.length === 600 && conRev === 3 && /\|revprop\|/.test(pend[0]) && /Cambiar la manija de la ventana/.test(ctx), JS([!!gemini, pend.length, conRev, pend[0]]));
+
+// G8. unir los comentarios cuando otro equipo escribió lo mismo mientras tanto (función pura, extraída del código)
+const fuente = fs.readFileSync(path.join(ROOT, 'final-obra/index.html'), 'utf8');
+const mfun = fuente.match(/\/\* <unir-comentarios> \*\/([\s\S]*?)\/\* <\/unir-comentarios> \*\//);
+const unir = mfun ? new Function(mfun[1] + '; return _unirComentarios;')() : null;
+const casos = unir ? [
+  [['', '', 'hola'], 'hola'], [['a', 'a', 'b'], 'b'], [['a', 'x', 'a'], 'x'], [['a', 'x', ''], 'x'], [['a', '', 'b'], 'b'],
+  [['a', 'x', 'b'], 'x\n\nb'], [['a', 'x b y', 'b'], 'x b y'], [['a', 'b', 'b'], 'b'], [['', 'otro', 'mio'], 'otro\n\nmio'],
+  [['a', 'a', '  b  '], 'b'], [['a', 'a', ''], ''], [[undefined, undefined, undefined], '']
+].map(([a, esperado]) => [a, esperado, unir(...a)]).filter(([, e, r]) => e !== r) : [['sin función']];
+ok('G8 si otro equipo cambió el mismo comentario mientras se escribía, quedan los dos (y nada se borra por error)', unir && casos.length === 0, JS(casos));
+
 const errs = errores.filter(e => !/net::|Failed to load|fetching the script/.test(e));
 ok('Z1 sin errores de página', errs.length === 0, JS(errs));
 const salidas = red.filter(x => !/fonts\.(googleapis|gstatic)|gstatic\.com\/firebasejs/.test(x));
