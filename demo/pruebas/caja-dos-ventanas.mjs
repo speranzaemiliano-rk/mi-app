@@ -733,6 +733,17 @@ const cuantos = (d, imp) => ((d && d.movs) || []).filter(m => m.imp === imp).len
   await A.waitForTimeout(400);
   ok('AC3 restaurar el mismo respaldo otra vez no duplica las patas', (await patasDe('caja_user_days_v2::fk::ARS')) === 1 && (await patasDe('caja_user_days_v2::ot::ARS')) === 1 && await A.evaluate(() => loans.length === 1));
   await c.close();
+
+  // AC4. El registro del préstamo se perdió pero las patas siguen en las cajas: al restaurar vuelve el préstamo SIN duplicar las patas que ya estaban
+  const c2 = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT], { 'caja_user_days_v2::ot::ARS': [mk(D1, 0, [{ imp: 70, cpt: 'y', ref: '' }])] })); const A2 = await abrir(c2); await trampaConfirm(A2);
+  await A2.evaluate(iso => registerLoan(activeContext(), contexts[1], 'ARS', 1000, 'prestamo-AC4', iso), D1);
+  const resp2 = await A2.evaluate(() => JSON.stringify(fullBackupPayload()));
+  await A2.evaluate(() => { loans = []; saveLoans(); });                      // sólo el registro: las patas quedan
+  await A2.setInputFiles('#importFile', { name: 'caja.json', mimeType: 'application/json', buffer: Buffer.from(resp2) });
+  await A2.waitForTimeout(500);
+  const pf = await diaG(A2, D1), po = await diaG(A2, D1, 'caja_user_days_v2::ot::ARS');
+  ok('AC4 el préstamo vuelve y sus patas, que ya estaban, NO se duplican (-1000 y +1000 una sola vez)', await A2.evaluate(() => loans.length === 1) && cuantos(pf, -1000) === 1 && cuantos(po, 1000) === 1, JS([imps(pf), imps(po)]));
+  await c2.close();
 }
 
 // ── AD. Si LA NUBE elimina el proyecto activo, se cierra el editor y se avisa (antes «Guardar día» asentaba la plata en el proyecto de al lado) ──
@@ -832,6 +843,10 @@ const cuantos = (d, imp) => ((d && d.movs) || []).filter(m => m.imp === imp).len
     ok(`AH2 a ${w}px al cerrar la barra se libera el espacio (la variable --ngb se va)`, await A.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--ngb').trim() === '' && !document.getElementById('noGuardoBar')));
   }
   await A.setViewportSize({ width: 1400, height: 900 });
+  await romper(A, /^caja_user_days_v2::fk::ARS/); await devolucion(A);
+  await A.evaluate(() => _ocultarAvisoNoGuardo());
+  ok('AH5 la reserva de espacio (--ngb) se fija en el mismo instante en que aparece la barra (no espera a un observador)', await A.evaluate(() => { _avisoNoGuardo(new Error('x')); const v = getComputedStyle(document.documentElement).getPropertyValue('--ngb').trim(); return /^[1-9]\d*(\.\d+)?px$/.test(v); }));
+  await A.evaluate(() => _ocultarAvisoNoGuardo());
   await romper(A, /^caja_user_days_v2::fk::ARS/); await devolucion(A);
   await A.emulateMedia({ media: 'print' });
   const imp = await A.evaluate(() => ({ barra: getComputedStyle(document.getElementById('noGuardoBar')).display, pad: getComputedStyle(document.querySelector('.app')).paddingTop }));
