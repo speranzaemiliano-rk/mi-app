@@ -1221,6 +1221,15 @@ function _anotarBase(key,arr){
   if(Array.isArray(arr))arr.forEach(d=>{if(d&&d.iso){m[d.iso]=_firmaDia(d);si[d.iso]=d.si}});
   _baseDias[key]=m;_baseSi[key]=si;
 }
+// Tras un guardado que FALLÓ: lo que hay en el almacenamiento ya quedó unido en la copia pendiente (`_unirConAlmacen` corrió antes de escribir), así que pasa a ser la base.
+// Si la base no avanza, cada guardado o lectura siguiente vuelve a «adoptar» lo mismo de la otra ventana y lo suma otra vez (el movimiento aparecía N veces).
+function _integrarBase(key){
+  try{
+    const base=_baseDias[key];if(!base)return;
+    const bs=_baseSi[key]||(_baseSi[key]={});
+    _colapsarDias(JSON.parse(localStorage.getItem(key)||'[]')).forEach(sd=>{if(sd&&sd.iso){base[sd.iso]=_firmaDia(sd);bs[sd.iso]=sd.si}});
+  }catch(_){}
+}
 // Unión de tres vías de una lista de entradas, como multiconjunto: queda lo de ESTA ventana, más lo que la otra AGREGÓ, menos lo que la otra QUITÓ.
 function _unirListas(base,mia,suya){
   const k=x=>JSON.stringify(_canon(x));
@@ -1324,8 +1333,11 @@ function _avisoNoGuardo(e){
       b.style.cssText='position:fixed;top:0;left:0;right:0;z-index:400;background:#b42318;color:#fff;padding:10px 44px 10px 16px;font-weight:600;font-size:14px;display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;text-align:center';
       b.className='no-guardo-bar';
       if(!document.getElementById('noGuardoCss')){const st=document.createElement('style');st.id='noGuardoCss';
-        // No se imprime (el Vale de Caja sale justo después de guardar) y en el celular ocupa menos para no tapar el menú ☰ ni los selectores.
-        st.textContent='@media print{#noGuardoBar{display:none!important}}@media (max-width:560px){#noGuardoBar{padding:6px 34px 6px 10px!important;font-size:12px!important;gap:6px!important;line-height:1.25}#noGuardoBar button{padding:4px 8px!important;font-size:12px!important}}';
+        // No se imprime (el Vale de Caja sale justo después de guardar) y en el celular ocupa menos. Como va fija arriba, la app se corre hacia abajo lo que mide la barra (`--ngb`):
+        // si no, tapaba el menú ☰ y los selectores de proyecto justo cuando hay un problema de guardado y más falta hacen.
+        st.textContent='.app{padding-top:var(--ngb,0px)}@media(min-width:1001px){.topbar{top:var(--ngb,0px)}.side{top:var(--ngb,0px);height:calc(100vh - var(--ngb,0px))}}'
+          +'@media print{#noGuardoBar{display:none!important}.app{padding-top:0!important}}'
+          +'@media (max-width:560px){#noGuardoBar{padding:6px 34px 6px 10px!important;font-size:12px!important;gap:6px!important;line-height:1.25}#noGuardoBar button{padding:4px 8px!important;font-size:12px!important}}';
         document.head.appendChild(st)}
       document.body.appendChild(b);
     }
@@ -1333,9 +1345,12 @@ function _avisoNoGuardo(e){
     b.innerHTML='⚠️ No se pudieron guardar tus cambios en este equipo'+(cuota?' (la memoria del navegador está llena)':'')+'. <b>No cierres ni recargues esta ventana.</b> '
       +'<button type="button" style="background:#fff;color:#b42318;border:0;border-radius:8px;padding:6px 12px;font-weight:700;cursor:pointer" onclick="descargarRespaldoPantalla()">Descargar un respaldo de lo que ves</button>'
       +'<button type="button" aria-label="Cerrar este aviso" title="Cerrar este aviso (vuelve a salir si otro guardado falla)" style="position:absolute;top:6px;right:8px;background:transparent;color:#fff;border:0;font-size:20px;line-height:1;cursor:pointer;padding:4px 8px" onclick="_ocultarAvisoNoGuardo()">✕</button>';
+    _ngbAjustar();
+    if(!b._ro&&window.ResizeObserver){b._ro=new ResizeObserver(_ngbAjustar);b._ro.observe(b)}
   }catch(_){}
 }
-function _ocultarAvisoNoGuardo(){try{const b=document.getElementById('noGuardoBar');if(b)b.remove()}catch(_){}}
+function _ngbAjustar(){try{const b=document.getElementById('noGuardoBar');if(b)document.documentElement.style.setProperty('--ngb',b.offsetHeight+'px');else document.documentElement.style.removeProperty('--ngb')}catch(_){}}
+function _ocultarAvisoNoGuardo(){try{const b=document.getElementById('noGuardoBar');if(b){if(b._ro)b._ro.disconnect();b.remove()}_ngbAjustar()}catch(_){}}
 // Escritura con comprobación: escribe, vuelve a leer y, si no quedó igual, lo avisa y guarda lo que NO se pudo escribir (en `_pendientes`) para no perderlo.
 function _escribirVerificado(key,txt){
   try{
@@ -1369,7 +1384,7 @@ function saveUser(){
     if(unidos)cascadeChain(activeContextId,CUR,userDays);
     _sellarCambios(key,userDays);
     const txt=JSON.stringify(userDays);
-    if(!_escribirVerificado(key,txt))return false;
+    if(!_escribirVerificado(key,txt)){_integrarBase(key);return false}
     _anotarBase(key,userDays);
     if(unidos)setTimeout(()=>{try{toast('Se sumó lo que cargaste en otra ventana de la Caja')}catch(_){}},50);
     return true;
@@ -2552,7 +2567,7 @@ function todayIso(){return isoLocal(new Date())}
 const LOANS_KEY='caja_loans_v1';
 function loadLoans(){try{const pend=_pendientes[LOANS_KEY];if(typeof pend==='string'){const pl=JSON.parse(pend);if(Array.isArray(pl))return pl}const r=localStorage.getItem(LOANS_KEY);const l=r?JSON.parse(r):[];_baseLoans=_copia(l);return l}catch(e){return []}}
 function saveLoans(){
-  try{const g=JSON.parse(localStorage.getItem(LOANS_KEY)||'null');if(Array.isArray(g)&&_baseLoans){const dl=_mergeDelMap(Object.assign({},delLoans),loadDelMap(DELLOAN_KEY));loans=_unirPorId(_baseLoans,loans,g,function(l){return !dl[l.id]})}}catch(e){}
+  try{const g=JSON.parse(localStorage.getItem(LOANS_KEY)||'null');if(Array.isArray(g)&&_baseLoans){const dl=_mergeDelMap(Object.assign({},delLoans),loadDelMap(DELLOAN_KEY));loans=_unirPorId(_baseLoans,loans,g,function(l){return _vivoTrasLapida(l,dl)})}}catch(e){}
   if(_escribirVerificado(LOANS_KEY,JSON.stringify(loans))){_baseLoans=_copia(loans);return true}
   return false;
 }
@@ -2591,7 +2606,7 @@ function saveUserDaysFor(ctxId,cur,arr){
   const k='caja_user_days_v2::'+ctxId+'::'+cur;
   try{
     _sellarCambios(k,arr);
-    if(!_escribirVerificado(k,JSON.stringify(arr)))return false;
+    if(!_escribirVerificado(k,JSON.stringify(arr))){_integrarBase(k);return false}
     _anotarBase(k,arr);
     return true;
   }catch(e){storageOK=false;try{_pendientes[k]=JSON.stringify(arr)}catch(_){}_avisoNoGuardo(e);return false}
@@ -3354,21 +3369,30 @@ function cancelEditLoan(){
   document.getElementById('loanErr').textContent='';
   renderLoanSelects();
 }
-function renderLoanSelects(){
+function renderLoanSelects(conservar){
+  const sf=document.getElementById('loanFrom'),st=document.getElementById('loanTo'),sc=document.getElementById('loanCur'),sd=document.getElementById('loanDate');
+  // `conservar` (repintado que dispara OTRA ventana, no la persona): se vuelve a armar la lista de proyectos pero se respeta lo que se estaba eligiendo
+  // (origen, destino, moneda y fecha) mientras siga siendo válido; si no, el préstamo se registraba con otra dirección, moneda o fecha que la que se veía armada.
+  const prev=conservar?{f:sf.value,t:st.value,c:sc.value,d:sd.value}:null;
   const empresas=[...new Set(contexts.map(c=>c.empresa))];
   const opts=empresas.map(emp=>'<optgroup label="'+esc(emp)+'">'+contexts.filter(c=>c.empresa===emp).map(c=>`<option value="${c.id}">${esc(c.proyecto)}</option>`).join('')+'</optgroup>').join('');
-  document.getElementById('loanFrom').innerHTML=opts;
-  document.getElementById('loanTo').innerHTML=opts;
-  document.getElementById('loanFrom').value=activeContextId;
-  const other=contexts.find(c=>c.id!==activeContextId);
-  if(other)document.getElementById('loanTo').value=other.id;
-  document.getElementById('loanCur').value=CUR;
+  sf.innerHTML=opts;
+  st.innerHTML=opts;
+  const valida=(sel,v)=>!!v&&Array.prototype.some.call(sel.options,o=>o.value===v);
+  if(prev&&valida(sf,prev.f)&&valida(st,prev.t)){sf.value=prev.f;st.value=prev.t}
+  else{
+    sf.value=activeContextId;
+    const other=contexts.find(c=>c.id!==activeContextId);
+    if(other)st.value=other.id;
+  }
+  sc.value=(prev&&prev.c)?prev.c:CUR;
   // El préstamo se propone SIEMPRE con la fecha real de hoy (se resetea al abrir /
   // refrescar la vista, no sólo si está vacío): así un préstamo entra como una
   // SALIDA del día de hoy y se ve en los movimientos de hoy, en vez de quedar
   // pegado a una fecha vieja. editLoan() pisa este valor después con la fecha del
   // préstamo que se está editando, así que editar sigue funcionando.
-  if(!editingLoanId)document.getElementById('loanDate').value=todayIso();
+  if(prev&&prev.d)sd.value=prev.d;
+  else if(!editingLoanId)sd.value=todayIso();
 }
 let loanFilterPair=null;
 function renderLoanSummary(){
@@ -4181,8 +4205,17 @@ document.getElementById('newDayBtn').onclick=()=>openEditor(null);
 
 /* ============ toast ============ */
 // Aviso (no confirmación): sin tilde de éxito, en rojo y más tiempo en pantalla.
-function toastAviso(msg){let t=document.getElementById('toastAviso');if(!t){t=document.createElement('div');t.id='toastAviso';t.setAttribute('role','alert');t.style.cssText='position:fixed;bottom:26px;left:50%;transform:translateX(-50%) translateY(20px);background:#b42318;color:#fff;font-weight:700;padding:13px 22px;border-radius:12px;z-index:310;box-shadow:var(--shadow);opacity:0;transition:.3s;font-size:14px;max-width:88vw;text-align:center';document.body.appendChild(t)}t.textContent='⚠️ '+msg;requestAnimationFrame(()=>{t.style.opacity=1;t.style.transform='translateX(-50%) translateY(0)'});clearTimeout(t._t);t._t=setTimeout(()=>{t.style.opacity=0;t.style.transform='translateX(-50%) translateY(20px)'},8000)}
-function toast(msg){let t=document.getElementById('toast');if(!t){t=document.createElement('div');t.id='toast';t.style.cssText='position:fixed;bottom:26px;left:50%;transform:translateX(-50%) translateY(20px);background:linear-gradient(135deg,var(--gold),#a8771f);color:#1a1206;font-weight:700;padding:13px 22px;border-radius:12px;z-index:300;box-shadow:var(--shadow);opacity:0;transition:.3s;font-size:14px;max-width:88vw;text-align:center';document.body.appendChild(t)}t.textContent='✓ '+msg;requestAnimationFrame(()=>{t.style.opacity=1;t.style.transform='translateX(-50%) translateY(0)'});clearTimeout(t._t);t._t=setTimeout(()=>{t.style.opacity=0;t.style.transform='translateX(-50%) translateY(20px)'},3000)}
+// Los dos avisos viven en el mismo lugar (abajo al centro): si el rojo sigue a la vista el de confirmación se apila ARRIBA, no queda tapado (en un conflicto entre ventanas la confirmación «se sumó lo que cargaste» es justo la que hay que ver).
+// `pointer-events:none`: invisibles seguían en el DOM y en un celular interceptaban los toques del botón «Guardar» de abajo.
+function _toastVisible(id){const t=document.getElementById(id);return !!(t&&t.style.opacity==='1')}
+function _toastApilar(){
+  try{
+    const a=document.getElementById('toastAviso'),t=document.getElementById('toast');
+    if(t)t.style.bottom=((a&&_toastVisible('toastAviso'))?(a.offsetHeight+36):26)+'px';
+  }catch(_){}
+}
+function toastAviso(msg){let t=document.getElementById('toastAviso');if(!t){t=document.createElement('div');t.id='toastAviso';t.setAttribute('role','alert');t.style.cssText='position:fixed;bottom:26px;left:50%;transform:translateX(-50%) translateY(20px);background:#b42318;color:#fff;font-weight:700;padding:13px 22px;border-radius:12px;z-index:310;box-shadow:var(--shadow);opacity:0;transition:.3s;font-size:14px;max-width:88vw;text-align:center;pointer-events:none';document.body.appendChild(t)}t.textContent='⚠️ '+msg;requestAnimationFrame(()=>{t.style.opacity=1;t.style.transform='translateX(-50%) translateY(0)';_toastApilar()});clearTimeout(t._t);t._t=setTimeout(()=>{t.style.opacity=0;t.style.transform='translateX(-50%) translateY(20px)';_toastApilar()},8000)}
+function toast(msg){let t=document.getElementById('toast');if(!t){t=document.createElement('div');t.id='toast';t.style.cssText='position:fixed;bottom:26px;left:50%;transform:translateX(-50%) translateY(20px);background:linear-gradient(135deg,var(--gold),#a8771f);color:#1a1206;font-weight:700;padding:13px 22px;border-radius:12px;z-index:300;box-shadow:var(--shadow);opacity:0;transition:.3s;font-size:14px;max-width:88vw;text-align:center;pointer-events:none';document.body.appendChild(t)}t.textContent='✓ '+msg;_toastApilar();requestAnimationFrame(()=>{t.style.opacity=1;t.style.transform='translateX(-50%) translateY(0)'});clearTimeout(t._t);t._t=setTimeout(()=>{t.style.opacity=0;t.style.transform='translateX(-50%) translateY(20px)'},3000)}
 
 /* ============ backup ============ */
 // Antes el botón exportaba solo userDays (la caja activa) — un backup manual
@@ -4247,6 +4280,26 @@ function openBackupPicker(){
   document.getElementById('overlay').classList.add('on');document.body.style.overflow='hidden';
 }
 document.getElementById('backupBtn').onclick=openBackupPicker;
+// Restaurar un respaldo es pedir EXPRESAMENTE esos días: contra una lápida (día borrado o movido) gana el día del archivo; si no, la lápida —con sello más nuevo— lo borraba de nuevo.
+// Devuelve true si el día del archivo es el que quedó (así el aviso cuenta sólo lo que entró de verdad). Lo usan el respaldo completo y el del formato viejo (un solo arreglo).
+function _importarDia(map,d){
+  const ya=map[d.iso];
+  map[d.iso]=(ya&&ya.empty&&!d.empty)?d:_elegirDia(ya,d);
+  return map[d.iso]===d;
+}
+// Los dos movimientos de caja de un préstamo (egreso en el origen, ingreso en el destino) que falten: sólo repone la pata que no está en cada caja.
+function _reponerPatasPrestamo(l){
+  try{
+    const ref='PRESTAMO#'+l.id,noteTxt=l.note?(' — '+l.note):'',monto=Math.abs(+l.amount||0);
+    if(!monto)return;
+    [[l.from,-monto,'Préstamo a '+ctxLabel(l.to)],[l.to,monto,'Préstamo de '+ctxLabel(l.from)]].forEach(p=>{
+      const c=p[0];
+      if(!c||!c.id||!contexts.some(x=>x.id===c.id))return;
+      const tiene=loadUserDaysFor(c.id,l.cur).some(d=>d&&!d.empty&&(d.movs||[]).some(m=>m&&m.ref===ref));
+      if(!tiene)applyLoanMovement(c.id,l.cur,l.iso,p[1],p[2]+noteTxt,ref);
+    });
+  }catch(_){}
+}
 document.getElementById('importFile').onchange=e=>{
   const f=e.target.files[0];if(!f)return;const r=new FileReader();
   r.onload=()=>{try{
@@ -4264,12 +4317,7 @@ document.getElementById('importFile').onchange=e=>{
           // movimientos). Antes ganaba siempre el archivo, así que importar un
           // respaldo viejo borraba lo cargado después en este dispositivo.
           const map={};loadUserDaysFor(ctxId,cur).forEach(d=>{if(d&&d.iso)map[d.iso]=d});
-          arr.forEach(d=>{if(d&&d.iso&&d.src==='user'){
-            const ya=map[d.iso];
-            // Restaurar un respaldo es pedir EXPRESAMENTE esos días: contra una lápida (día borrado o movido) gana el día del archivo; si no, la lápida —con sello más nuevo— lo borraba de nuevo.
-            map[d.iso]=(ya&&ya.empty&&!d.empty)?d:_elegirDia(ya,d);
-            if(map[d.iso]===d)days++;
-          }});
+          arr.forEach(d=>{if(d&&d.iso&&d.src==='user'){if(_importarDia(map,d))days++}});
           saveUserDaysFor(ctxId,cur,Object.keys(map).sort().map(k=>map[k]));
         });
       });
@@ -4277,17 +4325,20 @@ document.getElementById('importFile').onchange=e=>{
       parsed.contexts.forEach(c=>{if(c&&c.id&&!contexts.some(x=>x.id===c.id))contexts.push({id:c.id,empresa:c.empresa,proyecto:c.proyecto,mod:Date.now()})});
       saveContexts();
       if(Array.isArray(parsed.loans)){
-        const ids=new Set(loans.map(l=>l.id));
-        parsed.loans.forEach(l=>{if(l&&l.id&&!ids.has(l.id))loans.push(Object.assign({},l,{mod:Date.now()}))});
+        const ids=new Set(loans.map(l=>l.id)),vuelven=[];
+        parsed.loans.forEach(l=>{if(l&&l.id&&!ids.has(l.id)){const nl=Object.assign({},l,{mod:Date.now()});loans.push(nl);vuelven.push(nl)}});
         saveLoans();
+        // Un préstamo que vuelve con el respaldo tiene que volver CON sus dos movimientos de caja: si se borró desde la app, las patas se quitaron y los días quedaron más nuevos que los del archivo (ganan ellos), y el préstamo regresaba sin patas (saldo de préstamos ≠ caja).
+        vuelven.forEach(_reponerPatasPrestamo);
       }
       userDays=loadUser();renderCtxSelectors();renderAll();
       toast('Respaldo completo importado: '+days+' día(s) en '+parsed.contexts.length+' empresa(s)/proyecto(s)');
     }else if(Array.isArray(parsed)){
       // Ídem para el respaldo viejo (una sola caja): fusiona, no reemplaza.
       const map={};userDays.forEach(d=>{if(d&&d.iso)map[d.iso]=d});
-      parsed.forEach(d=>{if(d&&d.iso&&d.src==='user')map[d.iso]=_elegirDia(map[d.iso],d)});
-      userDays=Object.keys(map).sort().map(k=>map[k]);saveUser();renderAll();toast(parsed.length+' día(s) importado(s)');
+      let adop=0;
+      parsed.forEach(d=>{if(d&&d.iso&&d.src==='user'){if(_importarDia(map,d))adop++}});   // misma regla que el respaldo completo: contra una lápida gana el día del archivo; el aviso cuenta sólo lo que entró
+      userDays=Object.keys(map).sort().map(k=>map[k]);saveUser();renderAll();toast(adop+' día(s) importado(s)');
     }else throw 0;
   }catch(err){alert('El archivo no es un respaldo válido.')}e.target.value=''};
   r.readAsText(f);
@@ -4660,7 +4711,19 @@ function applyRemote(d){
     }));
     if(Array.isArray(fus.loans))_escribirVerificado('caja_loans_v1',JSON.stringify(fus.loans));
   }catch(e){}
-  try{contexts=loadContexts();loans=loadLoans();if(!contexts.some(c=>c.id===activeContextId))activeContextId=contexts[0].id;userDays=loadUser();_barrerPrestamosHuerfanos();renderCtxSelectors();renderAll();}catch(e){}
+  try{
+    const antes=activeContextId,teniaAbierto=document.getElementById('edOverlay').classList.contains('on');
+    contexts=loadContexts();loans=loadLoans();if(!contexts.some(c=>c.id===activeContextId))activeContextId=contexts[0].id;userDays=loadUser();
+    _limpiarPendientesHuerfanos();
+    // Otro dispositivo borró el proyecto en el que estabas: esta ventana pasa a OTRA caja. Lo que se estaba tipeando en el editor (o un modal con botones por posición) ya no es de esta caja:
+    // se cierra y se avisa, igual que cuando lo borra otra ventana (si no, «Guardar día» asentaba la plata de un proyecto en el de al lado).
+    if(activeContextId!==antes){
+      try{localStorage.setItem(ACTIVE_CTX_KEY,activeContextId)}catch(_){}
+      cascadeChain(activeContextId,CUR,userDays);closeModal();closeEditor();
+      toastAviso('Otro dispositivo eliminó el proyecto en el que estabas: ahora ves «'+ctxLabel(activeContext())+'».'+(teniaAbierto?' Se cerró lo que estabas editando.':''));
+    }
+    _barrerPrestamosHuerfanos();renderCtxSelectors();renderAll();
+  }catch(e){}
   _applyingRemote=false;
 }
 
@@ -5083,6 +5146,16 @@ document.getElementById('syncBtn').onclick=abrirCuenta;
 /* Interceptar guardados locales para empujar a la nube (no invasivo) */
 // Ojo: NO se filtra por _syncReady acá. Si la nube todavía no está lista, el cambio
 // tiene que quedar marcado como pendiente igual — filtrarlo era perderlo para siempre.
+// Lo pendiente de un proyecto que ya no existe (otra ventana o la nube lo borró) no se va a guardar nunca: se descarta, si no la barra roja y el aviso al cerrar quedaban para siempre.
+function _limpiarPendientesHuerfanos(){
+  let quito=false;
+  const claves=new Set(Object.keys(_pendientes).concat(Object.keys(_baseDias),Object.keys(_baseSi)));   // la base recordada también: sin ella queda memoria de una caja que ya no existe
+  claves.forEach(k=>{
+    const m=/^caja_user_days_v2::(.+)::(ARS|USD)$/.exec(k);
+    if(m&&!contexts.some(c=>c.id===m[1])){if(_pendientes[k]!==undefined)quito=true;delete _pendientes[k];delete _baseDias[k];delete _baseSi[k]}
+  });
+  if(quito&&!Object.keys(_pendientes).length){storageOK=true;_ocultarAvisoNoGuardo()}
+}
 /* Otra ventana de la Caja guardó algo: esta se actualiza sola (si no, seguiría con su copia vieja y la próxima vez que guarde la pisaría). */
 window.addEventListener('storage',function(e){
   try{
@@ -5101,6 +5174,7 @@ window.addEventListener('storage',function(e){
       contexts=loadContexts();loans=loadLoans();
       _mergeDelMap(delContexts,loadDelMap(DELCTX_KEY));_mergeDelMap(delLoans,loadDelMap(DELLOAN_KEY));   // las lápidas de la otra ventana también: si no, una subida vieja de la nube resucitaba lo que ella borró
       if(!contexts.some(c=>c.id===activeContextId))activeContextId=contexts[0].id;
+      _limpiarPendientesHuerfanos();
       // Si el proyecto activo ya no existe (lo borraron en otra ventana) esta pasa a OTRA caja: hay que traer SUS días, no seguir con los del borrado
       // (si no, el próximo guardado escribiría los días de una caja sobre la otra).
       if(activeContextId!==antes){
@@ -5110,7 +5184,9 @@ window.addEventListener('storage',function(e){
       }
       renderCtxSelectors();renderAll();
       _repintarDetalleCreditos();
-      try{if(currentView==='loans')renderLoans()}catch(_){}
+      // La vista Préstamos se pone al día SIN tocar el formulario (se conserva lo que se está escribiendo o editando) y SIN barrer patas huérfanas:
+      // el barrido compara contra la lista de préstamos de ESTE instante y, si el evento llega entre las patas y la lista de otra ventana, borraba las patas de un préstamo que todavía no terminó de registrarse. El barrido queda al entrar a la vista.
+      try{if(currentView==='loans'){renderLoanSelects(true);renderLoanSummary();renderLoanBalances();renderLoanTable();renderCtxLoanBadge()}}catch(_){}
     }
   }catch(_){}
 });

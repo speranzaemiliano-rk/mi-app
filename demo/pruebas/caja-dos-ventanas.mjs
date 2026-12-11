@@ -658,6 +658,263 @@ const D3 = '2026-12-03';
   await c.close();
 }
 
+// ───────────────────────── Retoques de la tercera revisión independiente (v133) ─────────────────────────
+const addMov = (p, iso, imp, k) => p.evaluate(([iso, imp, k]) => { const ud = k ? loadUserDaysFor(k, 'ARS') : userDays; let d = ud.find(x => x.iso === iso); d.movs.push({ imp, cpt: 'm' + imp, ref: '' }); d.nmov = d.movs.length; if (k) saveUserDaysFor(k, 'ARS', ud); else saveUser(); }, [iso, imp, k || null]);
+const cuantos = (d, imp) => ((d && d.movs) || []).filter(m => m.imp === imp).length;
+
+// ── AA. Tras un guardado FALLIDO, lo que trajo la otra ventana no se vuelve a sumar en cada guardado siguiente (antes aparecía N veces: saldo inflado) ──
+{
+  let c = await contexto(semD([mk(D1, 0, [{ imp: 100, cpt: 'x', ref: '' }])])); let A = await abrir(c); let B = await abrir(c);
+  await romper(A, /^caja_user_days_v2::fk::ARS/);
+  await addMov(A, D1, 11);                           // falla: queda pendiente
+  await addMov(B, D1, 777);                          // la otra ventana guarda (A ignora el evento: tiene la clave pendiente)
+  await A.waitForTimeout(300);
+  await addMov(A, D1, 22); await addMov(A, D1, 33);  // siguen fallando
+  await A.evaluate(() => { window.__romper = false; });
+  await addMov(A, D1, 44);
+  const g = await diaG(A, D1);
+  ok('AA1 el movimiento de la otra ventana queda UNA vez (aunque A haya guardado 3 veces con la escritura fallando)', cuantos(g, 777) === 1 && cuantos(g, 11) === 1 && cuantos(g, 44) === 1 && cuantos(g, 100) === 1, JS(imps(g)));
+  await c.close();
+
+  // Caja que NO es la activa (destino de un préstamo): cada operación vuelve a cargarla y unirla (las patas caen en el MISMO día que el movimiento de la otra ventana)
+  const dOt = [mk(D1, 0, [{ imp: 70, cpt: 'y', ref: '' }])];
+  c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT], { 'caja_user_days_v2::ot::ARS': dOt })); A = await abrir(c); B = await abrir(c);
+  await romper(A, /^caja_user_days_v2::ot::ARS/);
+  await A.evaluate(iso => registerLoan(activeContext(), contexts[1], 'ARS', 1000, 'p1', iso), D1);
+  await addMov(B, D1, 7777, 'ot');
+  await A.waitForTimeout(300);
+  await A.evaluate(iso => { registerLoan(activeContext(), contexts[1], 'ARS', 2000, 'p2', iso); registerLoan(activeContext(), contexts[1], 'ARS', 3000, 'p3', iso); }, D1);
+  await A.evaluate(() => { window.__romper = false; });
+  await A.evaluate(iso => registerLoan(activeContext(), contexts[1], 'ARS', 4000, 'p4', iso), D1);
+  const go = await diaG(A, D1, 'caja_user_days_v2::ot::ARS');
+  ok('AA2 en la caja de destino (no activa) lo de la otra ventana también queda UNA vez (v132 lo repetía 3)', cuantos(go, 7777) === 1 && cuantos(go, 70) === 1, JS(imps(go)));
+  await c.close();
+
+  // Control: una lectura de sólo lectura con la clave activa pendiente NO apaga la unión del próximo guardado
+  c = await contexto(semD([mk(D1, 0, [{ imp: 100, cpt: 'x', ref: '' }])])); A = await abrir(c); B = await abrir(c);
+  await romper(A, /^caja_user_days_v2::fk::ARS/);
+  await addMov(A, D1, 11);
+  await addMov(B, D1, 777);
+  await A.waitForTimeout(300);
+  await A.evaluate(() => { loadUserDaysFor('fk', 'ARS'); _nReales('fk', 'ARS'); loadUserDaysFor('fk', 'ARS'); window.__romper = false; });
+  await addMov(A, D1, 44);
+  const g3 = await diaG(A, D1);
+  ok('AA3 (control) tras lecturas de sólo lectura, el siguiente guardado igual trae lo de la otra ventana, una vez', cuantos(g3, 777) === 1 && cuantos(g3, 11) === 1 && cuantos(g3, 44) === 1, JS(imps(g3)));
+  await c.close();
+}
+
+// ── AB. Un préstamo que se RESTAURÓ (sello nuevo, posterior a su lápida) no lo borra el guardado de préstamos de una ventana desactualizada ──
+{
+  const c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT])); const A = await abrir(c); const B = await abrir(c);
+  await congelar(B);                                                                // B no procesa los eventos: sigue creyendo que no hay préstamos
+  const LX = { id: 'ln_X', iso: D1, from: CTX_FK, to: CTX_OT, cur: 'ARS', amount: 1000, note: '', mod: Date.now() };
+  await A.evaluate(l => { localStorage.setItem('caja_del_loans_v1', JSON.stringify({ ln_X: Date.now() - 5000 })); localStorage.setItem('caja_loans_v1', JSON.stringify([l])); }, LX);
+  await B.evaluate(iso => registerLoan(activeContext(), contexts[1], 'ARS', 50, 'otro-AB', iso), ISO);
+  const ids = (await leer(B, 'caja_loans_v1') || []).map(l => l.id);
+  ok('AB1 el préstamo restaurado (más nuevo que su lápida) sobrevive al guardado de la ventana vieja, y el nuevo también', ids.includes('ln_X') && ids.length === 2, JS(ids));
+  await c.close();
+}
+
+// ── AC. Restaurar un respaldo devuelve el préstamo CON sus dos movimientos de caja (no sólo el registro) ──
+{
+  const c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT], { 'caja_user_days_v2::ot::ARS': [mk(D1, 0, [{ imp: 70, cpt: 'y', ref: '' }])] })); const A = await abrir(c); await trampaConfirm(A); await espiarToasts(A);
+  await A.evaluate(iso => registerLoan(activeContext(), contexts[1], 'ARS', 1000, 'prestamo-AC', iso), D1);
+  const resp = await A.evaluate(() => JSON.stringify(fullBackupPayload()));
+  await A.evaluate(() => deleteLoan(loans[0].id));
+  const patasDe = async k => (await leer(A, k) || []).reduce((n, d) => n + (d.movs || []).filter(m => /^PRESTAMO#/.test(m.ref || '')).length, 0);
+  ok('AC0 (control) al borrar el préstamo se van sus dos patas', (await patasDe('caja_user_days_v2::fk::ARS')) === 0 && (await patasDe('caja_user_days_v2::ot::ARS')) === 0);
+  await A.setInputFiles('#importFile', { name: 'caja.json', mimeType: 'application/json', buffer: Buffer.from(resp) });
+  await A.waitForTimeout(500);
+  const nl = await A.evaluate(() => loans.length);
+  ok('AC1 el préstamo vuelve con su pata de egreso en el origen y la de ingreso en el destino (los saldos de préstamos cuadran con la caja)', nl === 1 && (await patasDe('caja_user_days_v2::fk::ARS')) === 1 && (await patasDe('caja_user_days_v2::ot::ARS')) === 1, JS({ nl, fk: await patasDe('caja_user_days_v2::fk::ARS'), ot: await patasDe('caja_user_days_v2::ot::ARS') }));
+  const dfk = await diaG(A, D1), dot = await diaG(A, D1, 'caja_user_days_v2::ot::ARS');
+  ok('AC2 con los importes correctos (-1000 / +1000) y sin duplicar lo que ya había', cuantos(dfk, -1000) === 1 && cuantos(dot, 1000) === 1 && cuantos(dfk, 500) === 1 && cuantos(dot, 70) === 1, JS([imps(dfk), imps(dot)]));
+  await A.setInputFiles('#importFile', { name: 'caja.json', mimeType: 'application/json', buffer: Buffer.from(resp) });
+  await A.waitForTimeout(400);
+  ok('AC3 restaurar el mismo respaldo otra vez no duplica las patas', (await patasDe('caja_user_days_v2::fk::ARS')) === 1 && (await patasDe('caja_user_days_v2::ot::ARS')) === 1 && await A.evaluate(() => loans.length === 1));
+  await c.close();
+}
+
+// ── AD. Si LA NUBE elimina el proyecto activo, se cierra el editor y se avisa (antes «Guardar día» asentaba la plata en el proyecto de al lado) ──
+{
+  const c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT], { 'caja_user_days_v2::ot::ARS': [mk(D1, 0, [{ imp: 70, cpt: 'y', ref: '' }])] })); const A = await abrir(c); await espiarToasts(A);
+  await A.evaluate(() => { openEditor(null); });
+  await A.evaluate(ot => applyRemote({ delContexts: { fk: Date.now() + 5 }, contexts: [ot], data: { ot: { ARS: [], USD: [] } }, loans: [] }), CTX_OT);
+  const e = await A.evaluate(() => ({ editor: document.getElementById('edOverlay').classList.contains('on'), activo: activeContextId, clave: localStorage.getItem(ACTIVE_CTX_KEY), ta: window.__ta, dias: userDays.map(d => d.iso) }));
+  ok('AD1 el editor se cierra, se pasa a la otra caja (y se recuerda) y se avisa con un cartel que dice que se cerró lo que se estaba editando', !e.editor && e.activo === 'ot' && e.clave === 'ot' && e.ta.some(t => /Otro dispositivo eliminó el proyecto/.test(t) && /Se cerró lo que estabas editando/.test(t)), JS(e));
+  ok('AD2 y la pantalla tiene los días de la caja nueva (no los del proyecto borrado)', e.dias.length === 1 && e.dias[0] === D1 && await A.evaluate(() => userDays.every(d => (d.movs || []).every(m => m.imp !== 500))), JS(e));
+  await c.close();
+}
+
+// ── AE. Respaldo del formato VIEJO (un solo arreglo de días): recupera lo borrado y el aviso cuenta sólo lo que entró ──
+{
+  const c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }]), mk(D2, 0, [{ imp: 300, cpt: 'y', ref: '' }])])); const A = await abrir(c); await trampaConfirm(A); await espiarToasts(A);
+  const viejo = await A.evaluate(() => JSON.stringify(userDays));
+  await A.evaluate(iso => deleteDay(iso), D1);
+  await A.setInputFiles('#importFile', { name: 'caja-vieja.json', mimeType: 'application/json', buffer: Buffer.from(viejo) });
+  await A.waitForTimeout(400);
+  const d1 = await diaG(A, D1);
+  ok('AE1 el día borrado vuelve al importar el respaldo viejo (la lápida ya no gana)', d1 && !d1.empty && cuantos(d1, 500) === 1, JS(d1));
+  ok('AE2 el aviso dice cuántos días ENTRARON de verdad (1: el borrado; el otro ya estaba igual y no cuenta)', await A.evaluate(() => window.__t.some(t => /^1 día\(s\) importado\(s\)$/.test(t))), JS(await A.evaluate(() => window.__t)));
+  await c.close();
+}
+
+// ── AF. La vista Préstamos NO pisa el formulario cuando otra ventana cambia algo (ni el de alta ni el de edición) ──
+{
+  const c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT])); const A = await abrir(c); const B = await abrir(c);
+  await B.evaluate(() => goToView('loans'));
+  await B.evaluate(iso => { document.getElementById('loanFrom').value = 'ot'; document.getElementById('loanTo').value = 'fk'; document.getElementById('loanCur').value = 'USD'; document.getElementById('loanDate').value = iso; document.getElementById('loanAmt').value = '1000'; document.getElementById('loanNote').value = 'a medio escribir'; }, D2);
+  await A.evaluate(iso => registerLoan(activeContext(), contexts[1], 'ARS', 10, 'de A', iso), ISO);
+  await B.waitForTimeout(700);
+  const f = await B.evaluate(() => ({ from: loanFrom.value, to: loanTo.value, cur: loanCur.value, date: loanDate.value, amt: loanAmt.value, nota: loanNote.value, tabla: document.getElementById('loanTable').textContent.includes('de A') }));
+  ok('AF1 origen, destino, moneda y fecha que se estaban eligiendo siguen igual (y la tabla muestra lo de A)', f.from === 'ot' && f.to === 'fk' && f.cur === 'USD' && f.date === D2 && f.amt === '1000' && f.nota === 'a medio escribir' && f.tabla, JS(f));
+  // edición de un préstamo existente
+  await A.evaluate(iso => registerLoan(contexts[1], contexts[0], 'USD', 500, 'L1', iso), D1);
+  await B.waitForTimeout(600);
+  await B.evaluate(() => { const l = loans.find(x => x.note === 'L1'); editLoan(l.id); document.getElementById('loanAmt').value = '600'; });
+  await A.evaluate(iso => registerLoan(activeContext(), contexts[1], 'ARS', 11, 'otro de A', iso), ISO);
+  await B.waitForTimeout(700);
+  const g = await B.evaluate(() => ({ from: loanFrom.value, to: loanTo.value, cur: loanCur.value, date: loanDate.value, amt: loanAmt.value, editando: editingLoanId }));
+  ok('AF2 con un préstamo EN EDICIÓN el formulario conserva su origen, destino, moneda y fecha (guardar no lo convierte en otro préstamo)', g.from === 'ot' && g.to === 'fk' && g.cur === 'USD' && g.date === D1 && g.amt === '600' && !!g.editando, JS(g));
+  await B.evaluate(() => loanSubmit.click()); await B.waitForTimeout(300);
+  const L = await B.evaluate(() => loans.filter(x => x.note === 'L1').map(l => [l.from.id, l.to.id, l.cur, l.amount]));
+  ok('AF3 al guardar la edición queda ot→fk USD 600', L.length === 1 && JS(L[0]) === JS(['ot', 'fk', 'USD', 600]), JS(L));
+  await c.close();
+}
+
+// ── AF4. Un evento de «contextos» que llega entre las patas y la lista de préstamos de otra ventana NO hace que se borren las patas (el barrido ya no corre desde el listener) ──
+{
+  const CTX_TR = { id: 'tr', empresa: 'Tercera SA', proyecto: 'Principal' };
+  const c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT, CTX_TR], { 'caja_user_days_v2::ot::ARS': [mk(D1, 0, [{ imp: 70, cpt: 'y', ref: '' }])], 'caja_user_days_v2::tr::ARS': [mk(D1, 0, [{ imp: 80, cpt: 'z', ref: '' }])] })); const A = await abrir(c); const B = await abrir(c);
+  await B.evaluate(() => goToView('loans'));
+  await A.evaluate(iso => { applyLoanMovement('ot', 'ARS', iso, -1000, 'Préstamo a Tercera SA', 'PRESTAMO#LZ'); applyLoanMovement('tr', 'ARS', iso, 1000, 'Préstamo de Otra SA', 'PRESTAMO#LZ'); }, D1);
+  await A.evaluate(() => { contexts.push({ id: 'zz', empresa: 'Zeta SA', proyecto: 'Principal', mod: Date.now() }); saveContexts(); });
+  await B.waitForTimeout(700);
+  await A.evaluate(iso => { loans.push({ id: 'LZ', iso, from: { id: 'ot', empresa: 'Otra SA', proyecto: 'Principal' }, to: { id: 'tr', empresa: 'Tercera SA', proyecto: 'Principal' }, cur: 'ARS', amount: 1000, note: '' }); saveLoans(); }, D1);
+  await B.waitForTimeout(500);
+  const pot = await diaG(A, D1, 'caja_user_days_v2::ot::ARS'), ptr = await diaG(A, D1, 'caja_user_days_v2::tr::ARS');
+  ok('AF4 las dos patas del préstamo siguen en sus cajas (la ventana que mira Préstamos no las barrió por llegarle antes la lista de proyectos)', cuantos(pot, -1000) === 1 && cuantos(ptr, 1000) === 1, JS([imps(pot), imps(ptr)]));
+  ok('AF5 y B ve el proyecto nuevo en los selectores (se repinta la lista sin tocar lo elegido)', await B.evaluate(() => [...document.getElementById('loanFrom').options].some(o => o.value === 'zz')));
+  await c.close();
+}
+
+// ── AG. Los avisos: el rojo no tapa a la confirmación, y los invisibles no interceptan toques ──
+{
+  const c = await contexto(); const A = await abrir(c);
+  await A.evaluate(() => { toastAviso('Otra ventana modificó el día que estás editando'); toast('Día actualizado'); });
+  await A.waitForTimeout(500);
+  const r = await A.evaluate(() => { const t = document.getElementById('toast').getBoundingClientRect(), a = document.getElementById('toastAviso').getBoundingClientRect(); return { tb: t.bottom, at: a.top, ta: t.top, aa: a.bottom }; });
+  ok('AG1 la confirmación se apila ENCIMA del aviso rojo (no queda tapada: sus rectángulos no se solapan)', r.tb <= r.at + 1, JS(r));
+  ok('AG2 los dos son transparentes a los toques (`pointer-events:none`): invisibles no tapan el botón «Guardar» del celular', await A.evaluate(() => ['toast', 'toastAviso'].every(id => getComputedStyle(document.getElementById(id)).pointerEvents === 'none')));
+  await A.evaluate(() => toast('solo'));
+  await A.waitForTimeout(3600);
+  await A.evaluate(() => { toastAviso('otro aviso'); });
+  await A.waitForTimeout(400);
+  await A.evaluate(() => toast('nuevo'));
+  await A.waitForTimeout(400);
+  const r2 = await A.evaluate(() => { const t = document.getElementById('toast').getBoundingClientRect(), a = document.getElementById('toastAviso').getBoundingClientRect(); return { tb: t.bottom, at: a.top }; });
+  ok('AG3 también si la confirmación llega DESPUÉS de que el aviso ya estaba a la vista', r2.tb <= r2.at + 1, JS(r2));
+  await c.close();
+}
+
+// ── AH. La barra roja de «no se pudo guardar» no tapa el menú ☰ ni el selector de proyecto, y no sale en el papel ──
+{
+  const c = await contexto(); const A = await abrir(c);
+  for (const [w, h] of [[390, 844], [320, 568], [1400, 900]]) {
+    await A.setViewportSize({ width: w, height: h });
+    await romper(A, /^caja_user_days_v2::fk::ARS/);
+    await devolucion(A);
+    await A.waitForTimeout(300);
+    const m = await A.evaluate(() => { const b = document.getElementById('noGuardoBar').getBoundingClientRect(), tb = document.querySelector('.topbar').getBoundingClientRect(), mt = document.querySelector('.menu-toggle').getBoundingClientRect(), sd = document.querySelector('.side').getBoundingClientRect(); return { barra: b.bottom, topbar: tb.top, toggle: mt.top, toggleVisible: getComputedStyle(document.querySelector('.menu-toggle')).display !== 'none', side: sd.top, ngb: getComputedStyle(document.documentElement).getPropertyValue('--ngb').trim() }; });
+    ok(`AH1 a ${w}px el topbar${w < 1000 ? ' y el botón ☰' : ''} quedan DEBAJO de la barra roja (no tapados)`, m.topbar >= m.barra - 1 && (!m.toggleVisible || m.toggle >= m.barra - 1) && m.ngb !== '', JS(m));
+    await A.evaluate(() => { window.__romper = false; });
+    await A.evaluate(() => { _ocultarAvisoNoGuardo(); });
+    ok(`AH2 a ${w}px al cerrar la barra se libera el espacio (la variable --ngb se va)`, await A.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--ngb').trim() === '' && !document.getElementById('noGuardoBar')));
+  }
+  await A.setViewportSize({ width: 1400, height: 900 });
+  await romper(A, /^caja_user_days_v2::fk::ARS/); await devolucion(A);
+  await A.emulateMedia({ media: 'print' });
+  const imp = await A.evaluate(() => ({ barra: getComputedStyle(document.getElementById('noGuardoBar')).display, pad: getComputedStyle(document.querySelector('.app')).paddingTop }));
+  ok('AH3 al imprimir la barra no sale y la app no queda corrida hacia abajo', imp.barra === 'none' && imp.pad === '0px', JS(imp));
+  await A.emulateMedia({ media: 'screen' });
+  await A.setViewportSize({ width: 390, height: 844 });
+  const alto = await A.evaluate(() => document.getElementById('noGuardoBar').getBoundingClientRect().height);
+  ok('AH4 en celular la barra es compacta (ajuste móvil: menos de 110 px)', alto < 110, String(alto));
+  await c.close();
+}
+
+// ── AI. Lo pendiente de un proyecto que OTRA ventana borró se descarta (la barra roja y el aviso al cerrar no quedan para siempre) ──
+{
+  const c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT], { 'caja_user_days_v2::ot::ARS': [mk(D1, 0, [{ imp: 70, cpt: 'y', ref: '' }])] })); const A = await abrir(c); const B = await abrir(c);
+  await romper(B, /^caja_user_days_v2::ot::ARS/);
+  await B.evaluate(iso => registerLoan(activeContext(), contexts[1], 'ARS', 1000, 'pend', iso), ISO);
+  ok('AI0 (control) B tiene una clave pendiente de «ot» y la barra roja', await B.evaluate(() => Object.keys(_pendientes).some(k => /ot::ARS/.test(k)) && !!document.getElementById('noGuardoBar')));
+  await A.evaluate(() => { delContexts['ot'] = Date.now() + 5; saveDelMaps(); contexts = contexts.filter(c => c.id !== 'ot'); saveContexts(); });
+  await B.waitForTimeout(700);
+  const e = await B.evaluate(() => ({ pend: Object.keys(_pendientes), barra: !!document.getElementById('noGuardoBar'), base: Object.keys(_baseDias).filter(k => /::ot::/.test(k)), baseSi: Object.keys(_baseSi).filter(k => /::ot::/.test(k)) }));
+  ok('AI1 se va el pendiente, la base recordada (días y saldo inicial) y la barra roja', e.pend.length === 0 && !e.barra && e.base.length === 0 && e.baseSi.length === 0, JS(e));
+  await c.close();
+}
+
+// ── AI2. Lo mismo cuando el borrado llega por la NUBE ──
+{
+  const c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT], { 'caja_user_days_v2::ot::ARS': [mk(D1, 0, [{ imp: 70, cpt: 'y', ref: '' }])] })); const A = await abrir(c);
+  await romper(A, /^caja_user_days_v2::ot::ARS/);
+  await A.evaluate(iso => registerLoan(activeContext(), contexts[1], 'ARS', 1000, 'pend', iso), ISO);
+  await A.evaluate(([f]) => applyRemote({ delContexts: { ot: Date.now() + 5 }, contexts: [f], data: {}, loans: [] }), [CTX_FK]);
+  ok('AI2 el borrado que llega por la nube también descarta lo pendiente de ese proyecto y apaga la barra roja', await A.evaluate(() => Object.keys(_pendientes).length === 0 && !document.getElementById('noGuardoBar') && !contexts.some(c => c.id === 'ot')));
+  await c.close();
+}
+
+// ── AJ. Ramas de la v132 que antes no tenían red ──
+{
+  // M1: el «Agregar movimiento» abierto de un proyecto NO sobrevive a pasar a otro proyecto (misma fecha)
+  const dOt = [mk(D1, 0, [{ imp: 70, cpt: 'y', ref: '' }])];
+  let c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT], { 'caja_user_days_v2::ot::ARS': dOt })); let A = await abrir(c); let B = await abrir(c);
+  await B.evaluate(() => { openQuickAdd(last.iso); document.getElementById('qaCpt').value = 'Venta'; });
+  await A.evaluate(() => { delContexts['fk'] = Date.now() + 5; saveDelMaps(); contexts = contexts.filter(c => c.id !== 'fk'); saveContexts(); });
+  await B.waitForTimeout(700);
+  ok('AJ1 si el proyecto activo desaparece, el «Agregar movimiento» a medio tipear NO queda abierto contra la otra caja (misma fecha, otro proyecto)', await B.evaluate(() => activeContextId === 'ot' && !document.getElementById('qaCpt')));
+  await c.close();
+
+  // M3: el selector de respaldo no cuenta lápidas
+  c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }]), lap(D2), lap(D3)])); A = await abrir(c);
+  await A.evaluate(() => openBackupPicker());
+  const txt = await A.evaluate(() => document.getElementById('bk_list').textContent.replace(/\s+/g, ' '));
+  ok('AJ2 el selector de respaldo cuenta 1 día (las 2 lápidas no son días)', /\(1 día\(s\)\)/.test(txt), txt);
+  await c.close();
+
+  // M4: el listener repinta el detalle de créditos cuando cambian proyectos/préstamos
+  c = await contexto(semD([mk(D1, 0, [], { credMovs: [{ imp: 100, note: 'Ana' }], credAdj: 100, cred: 100 })], [CTX_FK, CTX_OT])); A = await abrir(c); B = await abrir(c);
+  await B.evaluate(() => { renderCreditDetailModal(null); window.__rep = 0; const o = renderCreditDetailModal; window.renderCreditDetailModal = function () { window.__rep++; return o.apply(this, arguments); }; });
+  await A.evaluate(() => { contexts.push({ id: 'zz', empresa: 'Zeta SA', proyecto: 'Principal', mod: Date.now() }); saveContexts(); });
+  await B.waitForTimeout(700);
+  ok('AJ3 un cambio de proyectos/préstamos en otra ventana repinta el detalle de créditos abierto', await B.evaluate(() => window.__rep >= 1), String(await B.evaluate(() => window.__rep)));
+  await c.close();
+
+  // M5: la nube no resucita un préstamo que este equipo borró (lápida local)
+  c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT])); A = await abrir(c);
+  await A.evaluate(() => { delLoans['LDEL'] = Date.now() + 5; saveDelMaps(); });
+  await A.evaluate(([f, o]) => applyRemote({ contexts: [f, o], data: {}, loans: [{ id: 'LDEL', iso: '2026-12-01', from: f, to: o, cur: 'ARS', amount: 5, note: '' }] }), [CTX_FK, CTX_OT]);
+  ok('AJ4 un préstamo borrado en este equipo no vuelve cuando la nube todavía lo trae', await A.evaluate(() => !loans.some(l => l.id === 'LDEL') && !JSON.parse(localStorage.getItem('caja_loans_v1') || '[]').some(l => l.id === 'LDEL')));
+  await c.close();
+
+  // M7: una caja que NO es la activa con una lápida y un día real de la misma fecha se lee como UN día
+  c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT], { 'caja_user_days_v2::ot::ARS': [lap(D1), mk(D1, 0, [{ imp: 70, cpt: 'y', ref: '' }, { imp: 80, cpt: 'z', ref: '' }])] })); A = await abrir(c);
+  const ot = await A.evaluate(() => loadUserDaysFor('ot', 'ARS').filter(d => d.iso === '2026-12-01').map(d => [d.empty, (d.movs || []).length]));
+  ok('AJ5 en una caja que no es la activa, una lápida y un día real de la misma fecha se leen como UN día (el real)', ot.length === 1 && !ot[0][0] && ot[0][1] === 2, JS(ot));
+  await c.close();
+
+  // M8: el aviso de importar cuenta sólo los días que entraron (uno que pierde contra lo de acá no cuenta)
+  c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }], { mod: Date.now() + 100000 })])); A = await abrir(c); await trampaConfirm(A); await espiarToasts(A);
+  const viejoD1 = mk(D1, 0, [{ imp: 9, cpt: 'viejo', ref: '' }], { mod: 1000 });
+  const resp = JSON.stringify({ exportedAt: ISO, contexts: [CTX_FK], data: { fk: { ARS: [viejoD1, viejoD1], USD: [] } }, loans: [] });
+  await A.setInputFiles('#importFile', { name: 'caja.json', mimeType: 'application/json', buffer: Buffer.from(resp) });
+  await A.waitForTimeout(400);
+  ok('AJ6 importar un día más VIEJO que el de acá no cuenta como importado (0 días), y lo de acá no se pisa', await A.evaluate(() => window.__t.some(t => /importado: 0 día\(s\)/.test(t))) && cuantos(await diaG(A, D1), 500) === 1 && cuantos(await diaG(A, D1), 9) === 0, JS(await A.evaluate(() => window.__t)));
+  await c.close();
+}
+
 const errs = errores.filter(e => !/net::|Failed to load/.test(e));
 ok('Z1 sin errores de página', errs.length === 0, JS(errs));
 console.log(res.map(r => r.join(' ')).join('\n'));
