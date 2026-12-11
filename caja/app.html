@@ -1120,8 +1120,14 @@ const CTX_KEY='caja_contexts_v1';
 const ACTIVE_CTX_KEY='caja_active_context_v1';
 const ACTIVE_CUR_KEY='caja_active_currency_v1';
 const DEFAULT_CTX={id:'default',empresa:'Mi Empresa',proyecto:'Principal'};
-function loadContexts(){try{const r=localStorage.getItem(CTX_KEY);const list=r?JSON.parse(r):null;if(Array.isArray(list)&&list.length)return list}catch(e){}return [DEFAULT_CTX]}
-function saveContexts(){try{localStorage.setItem(CTX_KEY,JSON.stringify(contexts))}catch(e){}}
+var _pendientes={},_baseCtx=null,_baseLoans=null;   // _pendientes: claves cuyo último guardado FALLÓ → lo que no llegó a escribirse (texto JSON); no se pierde y entra al respaldo
+function _copia(x){try{return JSON.parse(JSON.stringify(x))}catch(e){return null}}
+function loadContexts(){try{const pend=_pendientes[CTX_KEY];if(typeof pend==='string'){const pl=JSON.parse(pend);if(Array.isArray(pl)&&pl.length)return pl}const r=localStorage.getItem(CTX_KEY);const list=r?JSON.parse(r):null;if(Array.isArray(list)&&list.length){_baseCtx=_copia(list);return list}}catch(e){}return [DEFAULT_CTX]}
+function saveContexts(){
+  try{const g=JSON.parse(localStorage.getItem(CTX_KEY)||'null');if(Array.isArray(g)&&g.length&&_baseCtx){const dc=_mergeDelMap(Object.assign({},delContexts),loadDelMap(DELCTX_KEY));contexts=_unirPorId(_baseCtx,contexts,g,function(c){return _vivoTrasLapida(c,dc)})}}catch(e){}   // junta lo que otra ventana agregó/cambió desde que esta lo leyó
+  if(_escribirVerificado(CTX_KEY,JSON.stringify(contexts))){_baseCtx=_copia(contexts);return true}
+  return false;
+}
 let contexts=loadContexts();
 function loadActiveContextId(){try{const r=localStorage.getItem(ACTIVE_CTX_KEY);if(r&&contexts.some(c=>c.id===r))return r}catch(e){}return contexts[0].id}
 let activeContextId=loadActiveContextId();
@@ -1142,7 +1148,11 @@ function newContextId(empresa,proyecto){let base=slug(empresa)+'__'+slug(proyect
 })();
 let storageOK=true;
 function userDaysKey(){return 'caja_user_days_v2::'+activeContextId+'::'+CUR}
-function loadUser(){try{const r=localStorage.getItem(userDaysKey());const arr=r?JSON.parse(r):[];_anotarBase(userDaysKey(),arr);return arr}catch(e){storageOK=false;return []}}
+function loadUser(){try{
+  const key=userDaysKey(),pend=_pendientes[key];
+  if(typeof pend==='string'){const pl=JSON.parse(pend);if(Array.isArray(pl))return pl}   // el último guardado de esta caja falló: lo que hay en memoria es lo único completo
+  const r=localStorage.getItem(key);const arr=r?JSON.parse(r):[];_anotarBase(key,arr);return arr
+}catch(e){storageOK=false;return []}}
 /* Sella con la hora los días que realmente cambiaron respecto de lo ya guardado.
    Ese sello (d.mod) es lo que después usa la fusión con la nube para saber qué
    versión de un mismo día es la más nueva cuando se editó desde dos lugares.
@@ -1168,22 +1178,31 @@ function _sellarCambios(key,arr){
    Ahora (1) cada ventana recuerda lo último que leyó o escribió de cada día (`_baseDias`), (2) antes de guardar junta lo que otra ventana guardó mientras
    tanto —un día que sólo cambió la otra se adopta; uno que cambiaron las dos se UNE entrada por entrada (tres vías: base, esta ventana, la otra)—, (3) las
    ventanas se avisan por el evento `storage` y se actualizan solas, y (4) si un guardado falla o no queda leíble, se avisa en rojo en vez de callar. */
-const _baseDias={};
+const _baseDias={},_baseSi={};
 /* <union-dias> */
+// Forma canónica de UNA entrada (movimiento, crédito, parte del conteo): claves ordenadas y sin los campos vacíos, así «{imp,cpt,ref}» y «{imp,cpt,ref:'',cid}» sin cid
+// no cuentan como cosas distintas sólo porque el editor las reescribió con otro orden o con un campo en blanco.
+function _canon(x){
+  if(x==null||typeof x!=='object'||Array.isArray(x))return x;
+  const o={};Object.keys(x).sort().forEach(k=>{const v=x[k];if(v===''||v==null)return;o[k]=v});
+  return o;
+}
 function _semDia(d){
   if(!d||typeof d!=='object')return null;
   // Sólo lo que carga una persona: lo derivado (si, sf, dif, cred…) se recalcula en cascada y no cuenta como «cambio».
-  return {iso:d.iso,empty:!!d.empty,movs:d.movs||[],credMovs:d.credMovs||[],fisMovs:d.fisMovs||[],caja:d.caja||[],chq:d.chq==null?null:d.chq,fis:d.fis==null?null:d.fis};
+  return {iso:d.iso,empty:!!d.empty,movs:(d.movs||[]).map(_canon),credMovs:(d.credMovs||[]).map(_canon),fisMovs:(d.fisMovs||[]).map(_canon),caja:d.caja||[],chq:d.chq==null?null:d.chq,fis:d.fis==null?null:d.fis};
 }
 function _firmaDia(d){try{return JSON.stringify(_semDia(d))}catch(e){return null}}
+// El primer día con datos: su saldo inicial NO es derivado (lo tipea una persona), a diferencia del de todos los demás.
+function _primerIso(a){let m=null;(a||[]).forEach(d=>{if(d&&d.iso&&!d.empty&&(m==null||d.iso<m))m=d.iso});return m}
 function _anotarBase(key,arr){
-  const m={};
-  if(Array.isArray(arr))arr.forEach(d=>{if(d&&d.iso)m[d.iso]=_firmaDia(d)});
-  _baseDias[key]=m;
+  const m={},si={};
+  if(Array.isArray(arr))arr.forEach(d=>{if(d&&d.iso){m[d.iso]=_firmaDia(d);si[d.iso]=d.si}});
+  _baseDias[key]=m;_baseSi[key]=si;
 }
 // Unión de tres vías de una lista de entradas, como multiconjunto: queda lo de ESTA ventana, más lo que la otra AGREGÓ, menos lo que la otra QUITÓ.
 function _unirListas(base,mia,suya){
-  const k=x=>JSON.stringify(x);
+  const k=x=>JSON.stringify(_canon(x));
   const cuenta=a=>{const m=new Map();(a||[]).forEach(x=>{const q=k(x);m.set(q,(m.get(q)||0)+1)});return m};
   const B=cuenta(base),S=cuenta(suya),delta=new Map();
   S.forEach((n,q)=>delta.set(q,n-(B.get(q)||0)));
@@ -1191,7 +1210,14 @@ function _unirListas(base,mia,suya){
   const quitar=new Map();delta.forEach((d,q)=>{if(d<0)quitar.set(q,-d)});
   const res=[];
   (mia||[]).forEach(x=>{const q=k(x),r=quitar.get(q)||0;if(r>0){quitar.set(q,r-1);return}res.push(x)});
-  (suya||[]).forEach(x=>{const q=k(x),d=delta.get(q)||0;if(d>0){res.push(x);delta.set(q,d-1)}});
+  (suya||[]).forEach(x=>{
+    const q=k(x),d=delta.get(q)||0;
+    if(d>0){
+      // Un crédito/movimiento con `cid` es UNA cosa: si las dos ventanas lo editaron, queda la versión de esta (no las dos).
+      if(x&&x.cid&&res.some(r=>r&&r.cid===x.cid)){delta.set(q,d-1);return}
+      res.push(x);delta.set(q,d-1);
+    }
+  });
   return res;
 }
 // Une UN día que cambiaron las dos ventanas. `base` = lo que ambas conocían (puede faltar si el día lo crearon las dos por separado).
@@ -1203,7 +1229,33 @@ function _unirDia(base,mia,suya){
     const igual=(JSON.stringify(mia[c]==null?null:mia[c])===JSON.stringify(b[c]==null?null:b[c]));
     if(igual&&suya[c]!==undefined)res[c]=suya[c];       // esta ventana no lo tocó: manda la otra
   });
+  // El conteo físico (fis) es la SUMA de sus partes: si las partes se unieron, el total sale de ellas.
+  if(res.caja&&res.caja.length)res.fis=Math.round(res.caja.reduce((t,v)=>t+(+v||0),0)*100)/100;
   res.empty=!!(mia.empty&&suya.empty);                   // una lápida nunca se come un día con datos (ni al revés)
+  return res;
+}
+// Unión de tres vías de una lista de objetos con `id` (préstamos, proyectos): lo de esta ventana + lo que la otra agregó − lo que la otra quitó.
+// `vivo(x)` dice si un elemento sigue vigente (lápidas de borrado).
+function _unirPorId(base,mias,suyas,vivo){
+  const J=x=>JSON.stringify(x);
+  const B=new Map(),S=new Map(),res=[],vistos=new Set();
+  (base||[]).forEach(x=>{if(x&&x.id)B.set(x.id,x)});
+  (suyas||[]).forEach(x=>{if(x&&x.id)S.set(x.id,x)});
+  (mias||[]).forEach(x=>{
+    if(!x||!x.id){res.push(x);return}
+    vistos.add(x.id);
+    const b=B.get(x.id),s=S.get(x.id);
+    if(b&&J(x)===J(b)){                                  // esta ventana no lo tocó
+      if(!s)return;                                      // y la otra lo borró: se va
+      res.push(J(s)===J(b)?x:s);return;                  // y la otra lo cambió: manda la otra
+    }
+    res.push(x);
+  });
+  S.forEach((s,id)=>{
+    if(vistos.has(id)||B.has(id))return;                 // ya está, o lo quitó esta ventana
+    if(typeof vivo==='function'&&!vivo(s))return;        // lápida
+    res.push(s);                                         // la otra lo agregó
+  });
   return res;
 }
 /* </union-dias> */
@@ -1215,23 +1267,30 @@ function _derivadosDia(d){
 }
 // Antes de escribir: junta lo que OTRA ventana guardó en `key` desde que esta lo leyó. Devuelve cuántos días adoptó o unió.
 function _unirConAlmacen(key,arr){
-  const base=_baseDias[key];
+  const base=_baseDias[key],baseSi=_baseSi[key]||{};
   if(!base||!Array.isArray(arr))return 0;
   let guardado;
   try{guardado=JSON.parse(localStorage.getItem(key)||'[]')}catch(e){return 0}
   if(!Array.isArray(guardado))return 0;
+  const primero=_primerIso(guardado);
   let n=0;
   guardado.forEach(sd=>{
     if(!sd||!sd.iso)return;
     const fs=_firmaDia(sd),fb=base[sd.iso];
-    if(fs===fb)return;                                   // lo guardado no cambió desde lo que esta ventana ya conocía
+    // El saldo inicial del PRIMER día lo tipea una persona (los demás se derivan): también cuenta como cambio.
+    const esPri=sd.iso===primero&&!sd.empty&&baseSi[sd.iso]!==undefined;
+    const siOtra=esPri&&sd.si!==baseSi[sd.iso];
+    if(fs===fb&&!siOtra)return;                          // lo guardado no cambió desde lo que esta ventana ya conocía
     const idx=arr.findIndex(d=>d&&d.iso===sd.iso);
     if(idx<0){arr.push(sd);n++;return}                   // un día que cargó otra ventana y esta no tiene
     const md=arr[idx],fm=_firmaDia(md);
-    if(fm===fs)return;                                   // ya dicen lo mismo
-    if(fm===fb){arr[idx]=sd;n++;return}                  // esta ventana no lo tocó: manda lo guardado
+    const siMia=esPri&&md.si!==baseSi[sd.iso];
+    if(fm===fs&&(!esPri||md.si===sd.si))return;          // ya dicen lo mismo
+    if(fm===fb&&!siMia){arr[idx]=sd;n++;return}          // esta ventana no lo tocó: manda lo guardado
     let bd=null;try{bd=fb?JSON.parse(fb):null}catch(e){}
-    arr[idx]=_derivadosDia(_unirDia(bd,md,sd));n++;      // las dos lo cambiaron: se unen, no se pisan
+    const r=_unirDia(bd,md,sd);
+    if(esPri)r.si=siMia?md.si:sd.si;                     // el saldo inicial: gana quien lo cambió
+    arr[idx]=_derivadosDia(r);n++;                       // las dos lo cambiaron: se unen, no se pisan
   });
   return n;
 }
@@ -1240,20 +1299,32 @@ function _avisoNoGuardo(e){
     let b=document.getElementById('noGuardoBar');
     if(!b){
       b=document.createElement('div');b.id='noGuardoBar';
-      b.style.cssText='position:fixed;top:0;left:0;right:0;z-index:400;background:#b42318;color:#fff;padding:12px 16px;font-weight:600;font-size:14px;display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;text-align:center';
+      b.style.cssText='position:fixed;top:0;left:0;right:0;z-index:400;background:#b42318;color:#fff;padding:10px 44px 10px 16px;font-weight:600;font-size:14px;display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;text-align:center';
       document.body.appendChild(b);
     }
     const cuota=e&&(e.name==='QuotaExceededError'||/quota/i.test(String(e.message||'')));
     b.innerHTML='⚠️ No se pudieron guardar tus cambios en este equipo'+(cuota?' (la memoria del navegador está llena)':'')+'. <b>No cierres ni recargues esta ventana.</b> '
-      +'<button type="button" style="background:#fff;color:#b42318;border:0;border-radius:8px;padding:6px 12px;font-weight:700;cursor:pointer" onclick="descargarRespaldoPantalla()">Descargar un respaldo de lo que ves</button>';
+      +'<button type="button" style="background:#fff;color:#b42318;border:0;border-radius:8px;padding:6px 12px;font-weight:700;cursor:pointer" onclick="descargarRespaldoPantalla()">Descargar un respaldo de lo que ves</button>'
+      +'<button type="button" aria-label="Cerrar este aviso" title="Cerrar este aviso (vuelve a salir si otro guardado falla)" style="position:absolute;top:6px;right:8px;background:transparent;color:#fff;border:0;font-size:20px;line-height:1;cursor:pointer;padding:4px 8px" onclick="_ocultarAvisoNoGuardo()">✕</button>';
   }catch(_){}
 }
 function _ocultarAvisoNoGuardo(){try{const b=document.getElementById('noGuardoBar');if(b)b.remove()}catch(_){}}
-// Respaldo de lo que HAY EN PANTALLA (memoria) para la caja activa: si el almacenamiento falla, el respaldo normal (que lee de ahí) no lo incluiría.
+// Escritura con comprobación: escribe, vuelve a leer y, si no quedó igual, lo avisa y guarda lo que NO se pudo escribir (en `_pendientes`) para no perderlo.
+function _escribirVerificado(key,txt){
+  try{
+    localStorage.setItem(key,txt);
+    if(localStorage.getItem(key)!==txt)throw new Error('lo guardado no coincide con lo escrito');   // un guardado que «anda» pero no queda leíble también es una pérdida
+    delete _pendientes[key];
+    if(!Object.keys(_pendientes).length){storageOK=true;_ocultarAvisoNoGuardo()}
+    return true;
+  }catch(e){_pendientes[key]=txt;storageOK=false;_avisoNoGuardo(e);return false}
+}
+// Respaldo de lo que HAY EN PANTALLA (memoria): si el almacenamiento falla, el respaldo normal (que lee de ahí) no lo incluiría.
 function descargarRespaldoPantalla(){
   try{
-    const raw=fullBackupPayload();
+    const raw=fullBackupPayload();   // lo que no se pudo escribir de OTRAS cajas/monedas viene de `_pendientes` (loadUserDaysFor)
     raw.data[activeContextId]=Object.assign({},raw.data[activeContextId]||{},{[CUR]:userDays});
+    raw.contexts=contexts;raw.loans=loans;
     const blob=new Blob([JSON.stringify(raw)],{type:'application/json'});
     const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='caja-respaldo-pantalla-'+todayIso()+'.json';
     document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},500);
@@ -1266,12 +1337,11 @@ function saveUser(){
     if(unidos)cascadeChain(activeContextId,CUR,userDays);
     _sellarCambios(key,userDays);
     const txt=JSON.stringify(userDays);
-    localStorage.setItem(key,txt);
-    if(localStorage.getItem(key)!==txt)throw new Error('lo guardado no coincide con lo escrito');   // un guardado que «anda» pero no queda leíble también es una pérdida
+    if(!_escribirVerificado(key,txt))return false;
     _anotarBase(key,userDays);
-    _ocultarAvisoNoGuardo();
     if(unidos)setTimeout(()=>{try{toast('Se sumó lo que cargaste en otra ventana de la Caja')}catch(_){}},50);
-  }catch(e){storageOK=false;_avisoNoGuardo(e)}
+    return true;
+  }catch(e){storageOK=false;try{_pendientes[key]=JSON.stringify(userDays)}catch(_){}_avisoNoGuardo(e);return false}
 }
 let userDays=loadUser();
 
@@ -2443,8 +2513,12 @@ function isoLocal(d){
 }
 function todayIso(){return isoLocal(new Date())}
 const LOANS_KEY='caja_loans_v1';
-function loadLoans(){try{const r=localStorage.getItem(LOANS_KEY);return r?JSON.parse(r):[]}catch(e){return []}}
-function saveLoans(){try{localStorage.setItem(LOANS_KEY,JSON.stringify(loans))}catch(e){}}
+function loadLoans(){try{const pend=_pendientes[LOANS_KEY];if(typeof pend==='string'){const pl=JSON.parse(pend);if(Array.isArray(pl))return pl}const r=localStorage.getItem(LOANS_KEY);const l=r?JSON.parse(r):[];_baseLoans=_copia(l);return l}catch(e){return []}}
+function saveLoans(){
+  try{const g=JSON.parse(localStorage.getItem(LOANS_KEY)||'null');if(Array.isArray(g)&&_baseLoans){const dl=_mergeDelMap(Object.assign({},delLoans),loadDelMap(DELLOAN_KEY));loans=_unirPorId(_baseLoans,loans,g,function(l){return !dl[l.id]})}}catch(e){}
+  if(_escribirVerificado(LOANS_KEY,JSON.stringify(loans))){_baseLoans=_copia(loans);return true}
+  return false;
+}
 let loans=loadLoans();
 /* ── Lápidas de borrado de préstamos/contextos (P1) ────────────────────────
    fusionarCajas une contexts y loans por id: si un dispositivo borra uno y otro
@@ -2458,15 +2532,26 @@ let loans=loadLoans();
 const DELCTX_KEY='caja_del_contexts_v1',DELLOAN_KEY='caja_del_loans_v1';
 function loadDelMap(k){try{const r=localStorage.getItem(k),o=r?JSON.parse(r):null;return (o&&typeof o==='object')?o:{}}catch(e){return {}}}
 let delContexts=loadDelMap(DELCTX_KEY),delLoans=loadDelMap(DELLOAN_KEY);
-function saveDelMaps(){try{localStorage.setItem(DELCTX_KEY,JSON.stringify(delContexts));localStorage.setItem(DELLOAN_KEY,JSON.stringify(delLoans))}catch(e){}}
+function saveDelMaps(){
+  try{delContexts=_mergeDelMap(loadDelMap(DELCTX_KEY),delContexts);delLoans=_mergeDelMap(loadDelMap(DELLOAN_KEY),delLoans)}catch(e){}   // las lápidas sólo crecen: se juntan con las de otra ventana
+  _escribirVerificado(DELCTX_KEY,JSON.stringify(delContexts));_escribirVerificado(DELLOAN_KEY,JSON.stringify(delLoans));
+}
 function _tombContext(id){if(id){delContexts[id]=Date.now();saveDelMaps()}}
 function _tombLoan(id){if(id){delLoans[id]=Date.now();saveDelMaps()}}
 function _mergeDelMap(dst,src){if(src&&typeof src==='object')Object.keys(src).forEach(function(id){const t=+src[id]||0;if(t>(dst[id]||0))dst[id]=t});return dst}
 function _vivoTrasLapida(item,delMap){if(!item||!item.id)return false;const d=delMap[item.id];return !(d!=null&&d>=(item.mod||0))}
 
 function ctxLabel(c){return c.empresa+' / '+c.proyecto}
-function loadUserDaysFor(ctxId,cur){try{const r=localStorage.getItem('caja_user_days_v2::'+ctxId+'::'+cur);return r?JSON.parse(r):[]}catch(e){return []}}
-function saveUserDaysFor(ctxId,cur,arr){try{const k='caja_user_days_v2::'+ctxId+'::'+cur;_sellarCambios(k,arr);const txt=JSON.stringify(arr);localStorage.setItem(k,txt);if(localStorage.getItem(k)!==txt)throw new Error('lo guardado no coincide con lo escrito');if(k===userDaysKey())_anotarBase(k,arr)}catch(e){storageOK=false;_avisoNoGuardo(e)}}
+function loadUserDaysFor(ctxId,cur){try{const k='caja_user_days_v2::'+ctxId+'::'+cur,pend=_pendientes[k];if(typeof pend==='string'){const pl=JSON.parse(pend);if(Array.isArray(pl))return pl}const r=localStorage.getItem(k);return r?JSON.parse(r):[]}catch(e){return []}}
+function saveUserDaysFor(ctxId,cur,arr){
+  const k='caja_user_days_v2::'+ctxId+'::'+cur;
+  try{
+    _sellarCambios(k,arr);
+    if(!_escribirVerificado(k,JSON.stringify(arr)))return false;
+    if(k===userDaysKey())_anotarBase(k,arr);
+    return true;
+  }catch(e){storageOK=false;try{_pendientes[k]=JSON.stringify(arr)}catch(_){}_avisoNoGuardo(e);return false}
+}
 function baseForCtx(ctxId,cur){return (ctxId==='default'&&cur==='ARS')?BASE_SEED:[]}
 // Recorre los días REALES (no vacíos) en orden cronológico y, si el saldo inicial
 // de alguno cargado por vos (día manual o generado por un préstamo) quedó
@@ -3179,6 +3264,7 @@ function _barrerHuerfanosCtx(ctxId,cur){
   return changed;
 }
 function _barrerPrestamosHuerfanos(){
+  if(_pendientes[LOANS_KEY]!==undefined)return false;   // la lista de préstamos no se pudo guardar: barrer ahora borraría movimientos válidos
   let activo=false;
   (contexts||[]).forEach(c=>['ARS','USD'].forEach(cur=>{
     if(_barrerHuerfanosCtx(c.id,cur)&&c.id===activeContextId&&cur===CUR)activo=true;
@@ -3346,7 +3432,7 @@ document.getElementById('loanSubmit').onclick=()=>{
 };
 
 /* ============ DAY EDITOR ============ */
-let editIso=null,edState=null;
+let editIso=null,edState=null,edDiaBase=null;   // edDiaBase: copia del día tal como estaba al abrir el editor (la base de la unión al guardar)
 // Los ajustes de crédito YA guardados (con nombre/concepto real) arrancan
 // ocultos cada vez que se abre el editor — hay que volver a poner la clave
 // para verlos, aunque sea la misma sesión de la página (pedido explícito del
@@ -3381,13 +3467,15 @@ function blankCredMov(){return{type:'in',amt:'',note:'',cpt:''}}
 function blankFisMov(){return{type:'in',amt:''}}
 function openEditor(existing){
   editIso=existing?existing.iso:null;
+  edDiaBase=null;
+  if(existing){const u=userDays.find(d=>d&&d.iso===existing.iso&&!d.empty);if(u)edDiaBase=_copia(u)}
   credRowsUnlocked=false;
   let m={iso:nuevoDiaFecha(),si:last?last.sf:0,fisMovs:[],chq:'',credSi:last?(last.cred||0):0,credMovs:[],movs:[blankMov()]};
   if(existing){
     // Compat: días guardados con un solo ajuste (credAdj, sin credMovs) se muestran
     // como una fila editable ya cargada, en vez de perder ese valor.
     const credMovs=(existing.credMovs&&existing.credMovs.length)
-      ?existing.credMovs.map(cm=>({type:cm.imp<0?'out':'in',amt:Math.abs(cm.imp),note:cm.note||'',cpt:cm.cpt||'',_preexisting:true}))
+      ?existing.credMovs.map(cm=>({type:cm.imp<0?'out':'in',amt:Math.abs(cm.imp),note:cm.note||'',cpt:cm.cpt||'',cid:cm.cid||'',_preexisting:true}))
       :(existing.credAdj?[{type:existing.credAdj<0?'out':'in',amt:Math.abs(existing.credAdj),note:'',cpt:'',_preexisting:true}]:[]);
     // Compat: días guardados con un solo total (fis, sin caja itemizada) se muestran
     // como una parte editable ya cargada, en vez de perder ese valor.
@@ -3396,7 +3484,7 @@ function openEditor(existing){
       :(existing.fis!=null?[{type:existing.fis<0?'out':'in',amt:Math.abs(existing.fis)}]:[]);
     m={iso:existing.iso,si:existing.si,fisMovs,chq:existing.chq==null?'':existing.chq,
        credSi:existing.credSi||0,credMovs,
-       movs:existing.movs.map(mv=>({type:mv.imp<0?'out':'in',amt:Math.abs(mv.imp),cpt:mv.cpt||'',ref:mv.ref||''}))};
+       movs:existing.movs.map(mv=>({type:mv.imp<0?'out':'in',amt:Math.abs(mv.imp),cpt:mv.cpt||'',ref:mv.ref||'',cid:mv.cid||''}))};
     if(!m.movs.length)m.movs=[blankMov()];
   }
   edState=m;edState.loans=[];edState.fx=[];
@@ -3688,7 +3776,8 @@ function computeEditor(){
     const sign=mv.type==='out'?-1:1;
     let imp=Math.round(sign*Math.abs(a)*100)/100;
     if(imp>=0)ing+=imp;else egr+=imp;
-    movs.push({imp,cpt:(mv.cpt||'').trim(),ref:(mv.ref||'').trim()});
+    const o={imp,cpt:(mv.cpt||'').trim(),ref:(mv.ref||'').trim()};if(mv.cid)o.cid=mv.cid;   // `cid` ata el movimiento con su crédito: el editor no puede perderlo
+    movs.push(o);
   });
   const sf=Math.round((si+ing+egr)*100)/100;
   // Neto de créditos a cobrar cargados ese día. NO entra en el saldo: el saldo es
@@ -3874,7 +3963,7 @@ function saveDay(){
   const cajaParts=(edState.fisMovs||[]).map(fm=>{const a=num(fm.amt);return a==null?null:Math.round((fm.type==='out'?-1:1)*Math.abs(a)*100)/100}).filter(v=>v!=null&&v!==0);
   const fis=cajaParts.length?Math.round(cajaParts.reduce((s,v)=>s+v,0)*100)/100:null;
   const chq=num(document.getElementById('f_chq').value);
-  const credMovs=(edState.credMovs||[]).map(cm=>{const a=num(cm.amt);if(a==null||a===0)return null;const o={imp:Math.round((cm.type==='out'?-1:1)*Math.abs(a)*100)/100,note:(cm.note||'').trim()};const c=(cm.cpt||'').trim();if(c)o.cpt=c;return o}).filter(Boolean);
+  const credMovs=(edState.credMovs||[]).map(cm=>{const a=num(cm.amt);if(a==null||a===0)return null;const o={imp:Math.round((cm.type==='out'?-1:1)*Math.abs(a)*100)/100,note:(cm.note||'').trim()};if(cm.cid)o.cid=cm.cid;const c=(cm.cpt||'').trim();if(c)o.cpt=c;return o}).filter(Boolean);
   const credAdj=Math.round(credMovs.reduce((s,cm)=>s+cm.imp,0)*100)/100;
   // Créditos NUEVOS (recién tipeados en esta sesión, no _preexisting) que
   // suman al saldo — "otorgar un crédito" — para el auto-imprimir del vale de
@@ -3942,14 +4031,31 @@ function saveDay(){
   // acumulado de créditos) justo abajo, a partir de credAdj.
   const rec={src:'user',sheet:'USER-'+iso,y,m:mo,d:dd,date:`${String(dd).padStart(2,'0')}/${String(mo).padStart(2,'0')}/${y}`,iso,wd:wdOf(iso),
     si:c.si,sf:c.sf,ing:c.ing,egr:c.egr,nmov:c.movs.length,dif,fis,chq,credAdj,credMovs,credSi:0,cred:0,empty:false,caja:cajaParts,
-    movs:c.movs.map(m=>({imp:m.imp,cpt:m.cpt,ref:m.ref}))};
+    movs:c.movs.map(m=>{const o={imp:m.imp,cpt:m.cpt,ref:m.ref};if(m.cid)o.cid=m.cid;return o})};
   // Una lápida (día borrado) de la MISMA fecha se reemplaza por el día nuevo: si quedaba al lado, dos entradas con la misma fecha hacían que recompute() se
   // quedara con la última y que un cambio de divisa/préstamo se escribiera sobre la otra, y el día mostraba otra cosa que lo guardado.
+  // Si OTRA ventana cambió este mismo día mientras el editor estaba abierto, lo que se guarda es la UNIÓN (base = el día como estaba al abrirlo, esta ventana = lo
+  // que se editó, la otra = lo que hay ahora en memoria). Antes el borrador viejo reemplazaba el día entero y lo que la otra había cargado desaparecía.
+  let recFinal=rec,unidoEditor=false;
+  if(editIso&&edDiaBase){
+    const cur=userDays.find(d=>d&&d.iso===editIso);
+    if(!cur||cur.empty){
+      if(!confirm('Otra ventana eliminó o movió este día mientras lo editabas.\n\n¿Querés guardarlo igual con lo que tenés acá?'))return;
+    }else if(_firmaDia(cur)!==_firmaDia(edDiaBase)){
+      recFinal=_derivadosDia(_unirDia(edDiaBase,rec,cur));unidoEditor=true;
+    }
+  }
   userDays=userDays.filter(d=>!(d&&d.empty&&d.iso===iso));
-  if(editIso){const idx=userDays.findIndex(d=>d.iso===editIso);if(idx>=0)userDays[idx]=rec;else userDays.push(rec)}
-  else userDays.push(rec);
+  if(editIso){
+    const idx=userDays.findIndex(d=>d.iso===editIso);
+    if(editIso!==iso){
+      // Cambió la fecha: el día viejo se deja como LÁPIDA (como al borrarlo); si no, una ventana que todavía lo tenga lo devolvería y el movimiento quedaría en dos fechas.
+      if(idx>=0)userDays[idx]=_diaLapida(editIso);else userDays.push(_diaLapida(editIso));
+      userDays.push(recFinal);
+    }else if(idx>=0)userDays[idx]=recFinal;else userDays.push(recFinal);
+  }else userDays.push(recFinal);
   cascadeChain(activeContextId,CUR,userDays);
-  saveUser();openMonths.add(y+'-'+String(mo).padStart(2,'0'));
+  const okGuardado=saveUser();openMonths.add(y+'-'+String(mo).padStart(2,'0'));
   // Préstamos entre empresas cargados en este día: origen = caja activa.
   // registerLoan agrega el egreso a este día (recién guardado) y el ingreso al destino.
   const pendingLoans=(edState.loans||[]).slice();
@@ -3968,7 +4074,7 @@ function saveDay(){
   const extras=[];
   if(pendingLoans.length)extras.push(pendingLoans.length+' préstamo(s)');
   if(pendingFx.length)extras.push(pendingFx.length+' cambio(s) de divisa');
-  toast(extras.length?((wasEdit?'Día actualizado':'Día agregado')+' + '+extras.join(' + ')+' registrado(s)'):(wasEdit?'Día actualizado':'Día agregado correctamente'));
+  if(okGuardado!==false)toast((extras.length?((wasEdit?'Día actualizado':'Día agregado')+' + '+extras.join(' + ')+' registrado(s)'):(wasEdit?'Día actualizado':'Día agregado correctamente'))+(unidoEditor?' · se sumó lo que cargaste en otra ventana':''));
   if(newGrants.length){
     // Imprime el vale del primer crédito recién otorgado en vez de abrir el
     // resumen del día — es lo que se acaba de generar, tiene prioridad. Si
@@ -3980,6 +4086,12 @@ function saveDay(){
     setTimeout(()=>openDayIso(iso),120);
   }
 }
+// Día VACÍO que marca «este día se borró» (ver deleteDay): la fusión lo trata como la versión más nueva.
+function _diaLapida(iso){
+  const p=String(iso).split('-'),y=+p[0],mo=+p[1],dd=+p[2];
+  return {src:'user',iso,y,m:mo,d:dd,date:p[2]+'/'+p[1]+'/'+p[0],wd:wdOf(iso),
+    empty:true,movs:[],credMovs:[],fisMovs:[],caja:[],ing:0,egr:0,nmov:0,si:0,sf:0,dif:null,fis:null,chq:null,cred:0,credSi:0,credAdj:0};
+}
 function deleteDay(iso){
   if(!confirm('¿Eliminar este día y todos sus movimientos? Esta acción no se puede deshacer.'))return;
   // No alcanza con sacar el día del array: la fusión con la nube une los días de
@@ -3989,9 +4101,7 @@ function deleteDay(iso){
   // nuevo, así para la fusión es la versión más reciente y el borrado se propaga a
   // todos lados en vez de revivir. recompute() filtra los días vacíos, así que no
   // se ve en ningún lado (lista, gráficos, KPIs) y el saldo encadenado lo saltea.
-  const p=String(iso).split('-'),y=+p[0],mo=+p[1],dd=+p[2];
-  const vacio={src:'user',iso,y,m:mo,d:dd,date:p[2]+'/'+p[1]+'/'+p[0],wd:wdOf(iso),
-    empty:true,movs:[],credMovs:[],fisMovs:[],caja:[],ing:0,egr:0,nmov:0,si:0,sf:0,dif:null,fis:null,chq:null,cred:0,credSi:0,credAdj:0};
+  const vacio=_diaLapida(iso);
   const idx=userDays.findIndex(d=>d.iso===iso);
   if(idx>=0)userDays[idx]=vacio;else userDays.push(vacio);
   cascadeChain(activeContextId,CUR,userDays);
@@ -4912,15 +5022,31 @@ window.addEventListener('storage',function(e){
   try{
     if(_applyingRemote||!e.key||e.storageArea!==localStorage)return;
     if(e.key===userDaysKey()){
+      if(_pendientes[e.key]!==undefined)return;   // el último guardado de esta caja falló: lo que hay en memoria es lo único completo, no se pisa (se une al próximo guardado)
+      const abierto=(editIso&&document.getElementById('edOverlay').classList.contains('on'))?editIso:null;
+      const antes=abierto?_firmaDia(userDays.find(d=>d&&d.iso===abierto)):null;
       userDays=loadUser();cascadeChain(activeContextId,CUR,userDays);renderAll();
-      toast('Se actualizó con lo que cargaste en otra ventana de la Caja');
+      _repintarDetalleCreditos();
+      const cambioAbierto=abierto&&_firmaDia(userDays.find(d=>d&&d.iso===abierto))!==antes;
+      toast(cambioAbierto?'Otra ventana modificó el día que estás editando: al guardar se suma a lo tuyo':'Se actualizó con lo que cargaste en otra ventana de la Caja');
     }else if(e.key==='caja_contexts_v1'||e.key==='caja_loans_v1'){
+      const antes=activeContextId;
       contexts=loadContexts();loans=loadLoans();
       if(!contexts.some(c=>c.id===activeContextId))activeContextId=contexts[0].id;
+      // Si el proyecto activo ya no existe (lo borraron en otra ventana) esta pasa a OTRA caja: hay que traer SUS días, no seguir con los del borrado
+      // (si no, el próximo guardado escribiría los días de una caja sobre la otra).
+      if(activeContextId!==antes){try{localStorage.setItem(ACTIVE_CTX_KEY,activeContextId)}catch(_){}userDays=loadUser();cascadeChain(activeContextId,CUR,userDays);closeModal();closeEditor()}
       renderCtxSelectors();renderAll();
     }
   }catch(_){}
 });
+// Si el detalle de créditos está abierto, se vuelve a pintar: sus botones (editar/borrar) apuntan a filas por posición y las de antes ya no son las mismas.
+function _repintarDetalleCreditos(){
+  try{
+    const ov=document.getElementById('overlay'),h=document.querySelector('#modal .mtop h3');
+    if(ov&&ov.classList.contains('on')&&h&&/Detalle de créditos a cobrar/.test(h.textContent))renderCreditDetailModal();
+  }catch(_){}
+}
 (function(){const _si=localStorage.setItem.bind(localStorage);localStorage.setItem=function(k,v){_si(k,v);try{if(!_applyingRemote&&/^caja_(contexts_v1|user_days_v2|loans_v1)/.test(k))schedulePush()}catch(e){}}})();
 
 /* ============ notificación diaria de arqueo (app nativa) ============ */
