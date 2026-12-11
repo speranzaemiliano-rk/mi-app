@@ -703,6 +703,23 @@ const cuantos = (d, imp) => ((d && d.movs) || []).filter(m => m.imp === imp).len
   await c.close();
 }
 
+// ── AA4. Idem con el SALDO INICIAL del primer día (lo tipea una persona): el último valor de la otra ventana gana aunque A haya guardado varias veces con la escritura fallando ──
+{
+  const c = await contexto(semD([mk(D1, 0, [{ imp: 100, cpt: 'x', ref: '' }])])); const A = await abrir(c); const B = await abrir(c);
+  await romper(A, /^caja_user_days_v2::fk::ARS/);
+  await addMov(A, D1, 11);                                                                          // falla
+  await B.evaluate(() => { userDays[0].si = 1000; saveUser(); });
+  await A.waitForTimeout(300);
+  await addMov(A, D1, 22);                                                                          // falla otra vez: adopta si=1000
+  await B.evaluate(() => { userDays[0].si = 2000; saveUser(); });
+  await A.waitForTimeout(300);
+  await A.evaluate(() => { window.__romper = false; });
+  await addMov(A, D1, 33);
+  const g = await diaG(A, D1);
+  ok('AA4 el saldo inicial que cambió la otra ventana por SEGUNDA vez (2000) no se pierde ni vuelve al primero (1000), y los movimientos de A siguen', g && g.si === 2000 && cuantos(g, 11) === 1 && cuantos(g, 22) === 1 && cuantos(g, 33) === 1, JS(g && [g.si, imps(g)]));
+  await c.close();
+}
+
 // ── AB. Un préstamo que se RESTAURÓ (sello nuevo, posterior a su lápida) no lo borra el guardado de préstamos de una ventana desactualizada ──
 {
   const c = await contexto(semD([mk(D1, 0, [{ imp: 500, cpt: 'x', ref: '' }])], [CTX_FK, CTX_OT])); const A = await abrir(c); const B = await abrir(c);
