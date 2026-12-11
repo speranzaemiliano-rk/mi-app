@@ -1122,7 +1122,7 @@ const ACTIVE_CUR_KEY='caja_active_currency_v1';
 const DEFAULT_CTX={id:'default',empresa:'Mi Empresa',proyecto:'Principal'};
 var _pendientes={},_baseCtx=null,_baseLoans=null;   // _pendientes: claves cuyo último guardado FALLÓ → lo que no llegó a escribirse (texto JSON); no se pierde y entra al respaldo
 function _copia(x){try{return JSON.parse(JSON.stringify(x))}catch(e){return null}}
-function loadContexts(){try{const pend=_pendientes[CTX_KEY];if(typeof pend==='string'){const pl=JSON.parse(pend);if(Array.isArray(pl)&&pl.length)return pl}const r=localStorage.getItem(CTX_KEY);const list=r?JSON.parse(r):null;if(Array.isArray(list)&&list.length){_baseCtx=_copia(list);return list}}catch(e){}return [DEFAULT_CTX]}
+function loadContexts(){try{const pend=_pendientes[CTX_KEY];if(typeof pend==='string'){const pl=JSON.parse(pend);if(Array.isArray(pl)&&pl.length)return pl}const r=localStorage.getItem(CTX_KEY);const list=r?JSON.parse(r):null;if(Array.isArray(list)&&list.length){_baseCtx=_copia(list);return list}}catch(e){}_baseCtx=_copia([DEFAULT_CTX]);return [DEFAULT_CTX]}
 function saveContexts(){
   try{const g=JSON.parse(localStorage.getItem(CTX_KEY)||'null');if(Array.isArray(g)&&g.length&&_baseCtx){const dc=_mergeDelMap(Object.assign({},delContexts),loadDelMap(DELCTX_KEY));contexts=_unirPorId(_baseCtx,contexts,g,function(c){return _vivoTrasLapida(c,dc)})}}catch(e){}   // junta lo que otra ventana agregó/cambió desde que esta lo leyó
   if(_escribirVerificado(CTX_KEY,JSON.stringify(contexts))){_baseCtx=_copia(contexts);return true}
@@ -1135,7 +1135,7 @@ function activeContext(){return contexts.find(c=>c.id===activeContextId)||contex
 function loadActiveCur(){try{const r=localStorage.getItem(ACTIVE_CUR_KEY);if(r==='ARS'||r==='USD')return r}catch(e){}return 'ARS'}
 let CUR=loadActiveCur();
 function slug(s){return (''+s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/(^-|-$)/g,'')||'x'}
-function newContextId(empresa,proyecto){let base=slug(empresa)+'__'+slug(proyecto),id=base,n=2;while(contexts.some(c=>c.id===id)){id=base+'-'+n;n++}return id}
+function newContextId(empresa,proyecto){let base=slug(empresa)+'__'+slug(proyecto),id=base,n=2;while(contexts.some(c=>c.id===id)||delContexts[id]!=null){id=base+'-'+n;n++}return id}   // tampoco el de uno BORRADO: la nube conserva sus días y el nuevo los heredaría
 
 /* ============ persistence (per empresa/proyecto + caja) ============ */
 (function migrateOldUserDays(){
@@ -1150,8 +1150,8 @@ let storageOK=true;
 function userDaysKey(){return 'caja_user_days_v2::'+activeContextId+'::'+CUR}
 function loadUser(){try{
   const key=userDaysKey(),pend=_pendientes[key];
-  if(typeof pend==='string'){const pl=JSON.parse(pend);if(Array.isArray(pl))return pl}   // el último guardado de esta caja falló: lo que hay en memoria es lo único completo
-  const r=localStorage.getItem(key);const arr=r?JSON.parse(r):[];_anotarBase(key,arr);return arr
+  if(typeof pend==='string'){const pl=_colapsarDias(JSON.parse(pend));if(Array.isArray(pl))return pl}   // el último guardado de esta caja falló: lo que hay en memoria es lo único completo
+  const r=localStorage.getItem(key);const arr=_colapsarDias(r?JSON.parse(r):[]);_anotarBase(key,arr);return arr
 }catch(e){storageOK=false;return []}}
 /* Sella con la hora los días que realmente cambiaron respecto de lo ya guardado.
    Ese sello (d.mod) es lo que después usa la fusión con la nube para saber qué
@@ -1195,6 +1195,27 @@ function _semDia(d){
 function _firmaDia(d){try{return JSON.stringify(_semDia(d))}catch(e){return null}}
 // El primer día con datos: su saldo inicial NO es derivado (lo tipea una persona), a diferencia del de todos los demás.
 function _primerIso(a){let m=null;(a||[]).forEach(d=>{if(d&&d.iso&&!d.empty&&(m==null||d.iso<m))m=d.iso});return m}
+// Datos anteriores a la v130 pueden traer DOS entradas con la misma fecha (una lápida y el día real). Queda UNA por fecha: la última CON datos; si ninguna los tiene, la última.
+// Sin esto, abrir y guardar un día así dejaba el día vacío (la unión con lo guardado aplicaba la lápida sobre lo editado).
+function _colapsarDias(arr){
+  if(!Array.isArray(arr))return arr;
+  const pos={};let rep=false;
+  arr.forEach((d,i)=>{
+    if(!d||!d.iso)return;
+    const p=pos[d.iso];
+    if(p===undefined){pos[d.iso]=i;return}
+    rep=true;
+    const q=arr[p];
+    if(!(d.empty&&q&&!q.empty))pos[d.iso]=i;
+  });
+  return rep?arr.filter((d,i)=>!d||!d.iso||pos[d.iso]===i):arr;
+}
+// El día de esa fecha tal como lo muestra la pantalla: la última entrada con datos (o, si no hay, la última).
+function _diaDeIso(arr,iso){
+  let vivo=null,ult=null;
+  (arr||[]).forEach(d=>{if(d&&d.iso===iso){ult=d;if(!d.empty)vivo=d}});
+  return vivo||ult;
+}
 function _anotarBase(key,arr){
   const m={},si={};
   if(Array.isArray(arr))arr.forEach(d=>{if(d&&d.iso){m[d.iso]=_firmaDia(d);si[d.iso]=d.si}});
@@ -1272,6 +1293,7 @@ function _unirConAlmacen(key,arr){
   let guardado;
   try{guardado=JSON.parse(localStorage.getItem(key)||'[]')}catch(e){return 0}
   if(!Array.isArray(guardado))return 0;
+  guardado=_colapsarDias(guardado);
   const primero=_primerIso(guardado);
   let n=0;
   guardado.forEach(sd=>{
@@ -1300,6 +1322,11 @@ function _avisoNoGuardo(e){
     if(!b){
       b=document.createElement('div');b.id='noGuardoBar';
       b.style.cssText='position:fixed;top:0;left:0;right:0;z-index:400;background:#b42318;color:#fff;padding:10px 44px 10px 16px;font-weight:600;font-size:14px;display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;text-align:center';
+      b.className='no-guardo-bar';
+      if(!document.getElementById('noGuardoCss')){const st=document.createElement('style');st.id='noGuardoCss';
+        // No se imprime (el Vale de Caja sale justo después de guardar) y en el celular ocupa menos para no tapar el menú ☰ ni los selectores.
+        st.textContent='@media print{#noGuardoBar{display:none!important}}@media (max-width:560px){#noGuardoBar{padding:6px 34px 6px 10px!important;font-size:12px!important;gap:6px!important;line-height:1.25}#noGuardoBar button{padding:4px 8px!important;font-size:12px!important}}';
+        document.head.appendChild(st)}
       document.body.appendChild(b);
     }
     const cuota=e&&(e.name==='QuotaExceededError'||/quota/i.test(String(e.message||'')));
@@ -1317,7 +1344,12 @@ function _escribirVerificado(key,txt){
     delete _pendientes[key];
     if(!Object.keys(_pendientes).length){storageOK=true;_ocultarAvisoNoGuardo()}
     return true;
-  }catch(e){_pendientes[key]=txt;storageOK=false;_avisoNoGuardo(e);return false}
+  }catch(e){
+    _pendientes[key]=txt;storageOK=false;_avisoNoGuardo(e);
+    // El interceptor de setItem sólo sube a la nube después de un guardado que SALIÓ BIEN: justo cuando falla hace falta la otra copia, así que se pide acá (el paquete incluye lo pendiente).
+    try{if(!_applyingRemote&&/^caja_(contexts_v1|user_days_v2|loans_v1)/.test(key))schedulePush()}catch(_){}
+    return false;
+  }
 }
 // Respaldo de lo que HAY EN PANTALLA (memoria): si el almacenamiento falla, el respaldo normal (que lee de ahí) no lo incluiría.
 function descargarRespaldoPantalla(){
@@ -1523,6 +1555,9 @@ document.querySelectorAll('#cajaSeg button').forEach(b=>{
 /* ============ edit / delete empresa & proyecto ============ */
 function removeContextStorage(ctxId){
   try{localStorage.removeItem('caja_user_days_v2::'+ctxId+'::ARS');localStorage.removeItem('caja_user_days_v2::'+ctxId+'::USD')}catch(e){}
+  // Lo pendiente y lo recordado de esas cajas se va con ellas: si no, la barra roja quedaba prendida por algo que ya no existe y un proyecto nuevo con el mismo nombre abría con esos días.
+  ['ARS','USD'].forEach(cur=>{const k='caja_user_days_v2::'+ctxId+'::'+cur;delete _pendientes[k];delete _baseDias[k];delete _baseSi[k]});
+  if(!Object.keys(_pendientes).length){storageOK=true;_ocultarAvisoNoGuardo()}
 }
 document.getElementById('ctxEmpresaEdit').onclick=()=>{
   const cur=activeContext(),oldName=cur.empresa;
@@ -1617,7 +1652,8 @@ function renderAll(){
   recompute();
   document.getElementById('footRange').textContent=first?(first.date+' — '+last.date):'Todavía no hay movimientos en esta caja';
   const sc=document.getElementById('savedCount');
-  if(sc)sc.innerHTML=userDays.length?(ic('save',13)+' '+userDays.length+' día(s) guardado(s) por vos'+(storageOK?'':' (no persiste aquí)')):'';
+  const nReales=userDays.filter(d=>d&&!d.empty).length;   // las lápidas (días borrados o movidos de fecha) no son días guardados
+  if(sc)sc.innerHTML=nReales?(ic('save',13)+' '+nReales+' día(s) guardado(s) por vos'+(storageOK?'':' (no persiste aquí)')):'';
   document.getElementById('ctxFootNote').innerHTML=(activeContextId==='default'&&CUR==='ARS')?'Generado desde el <span class="hl">histórico importado</span>':'';
   // Tres números que son tres cosas distintas y conviene no mezclar: lo que hay
   // en el cajón, lo que te deben, y la suma. El saldo de la caja es el EFECTIVO
@@ -1754,7 +1790,8 @@ function renderDayMovs(){
   const d=last;
   const t=document.getElementById('dayPanelTitle'),s=document.getElementById('dayPanelSub'),el=document.getElementById('dayMovs'),eb=document.getElementById('dayEditBtn'),ab=document.getElementById('dayAddBtn'),qa=document.getElementById('dayQuickAdd'),sb=document.getElementById('daySelBtn'),pb=document.getElementById('dayPrintBtn');
   if(!t||!s||!el)return;
-  if(qa){qa.style.display='none';qa.innerHTML=''}
+  // El alta rápida abierta (con lo que se venía tipeando) sobrevive al repintado si sigue siendo el mismo día y la misma caja: otra ventana que guarda algo la vaciaba.
+  if(qa&&!(qa.style.display==='block'&&d&&qa.dataset.iso===d.iso&&qa.dataset.ctx===activeContextId+'|'+CUR)){qa.style.display='none';qa.innerHTML=''}
   if(d&&d.iso!==_daySelIso){_daySelIso=d.iso;dayMovsSelecting=false;daySelSet=new Set()}
   if(!d){t.textContent='Movimientos del día';s.textContent='Sin días registrados';el.innerHTML=`<div class="empty-state"><div class="big">${ic('receipt',30)}</div>Todavía no cargaste ningún día en esta caja</div>`;if(eb)eb.style.display='none';if(ab)ab.style.display='none';if(sb)sb.style.display='none';if(pb)pb.style.display='none';updateDaySelBar();return}
   t.textContent='Movimientos del día';
@@ -1786,7 +1823,7 @@ function openQuickAdd(iso){
   const open=box.style.display==='block'&&box.dataset.iso===iso;
   if(open){box.style.display='none';box.innerHTML='';return}
   _qaType='in';
-  box.dataset.iso=iso;
+  box.dataset.iso=iso;box.dataset.ctx=activeContextId+'|'+CUR;
   const symLabel=CUR_SYM[CUR];
   box.innerHTML=`<div class="ctrlbox" style="margin-bottom:16px">
     <div class="fgrid" style="grid-template-columns:112px 1.5fr 1fr auto;align-items:end;gap:10px;margin-bottom:0">
@@ -2542,13 +2579,20 @@ function _mergeDelMap(dst,src){if(src&&typeof src==='object')Object.keys(src).fo
 function _vivoTrasLapida(item,delMap){if(!item||!item.id)return false;const d=delMap[item.id];return !(d!=null&&d>=(item.mod||0))}
 
 function ctxLabel(c){return c.empresa+' / '+c.proyecto}
-function loadUserDaysFor(ctxId,cur){try{const k='caja_user_days_v2::'+ctxId+'::'+cur,pend=_pendientes[k];if(typeof pend==='string'){const pl=JSON.parse(pend);if(Array.isArray(pl))return pl}const r=localStorage.getItem(k);return r?JSON.parse(r):[]}catch(e){return []}}
+function loadUserDaysFor(ctxId,cur){try{
+  const k='caja_user_days_v2::'+ctxId+'::'+cur,pend=_pendientes[k];
+  // Si el último guardado de esa caja falló, lo pendiente es lo único completo de ESTA ventana, pero otra ventana pudo guardar algo después: se unen (si no, el próximo guardado —un préstamo, un cambio de divisa, importar— pisaba lo de la otra).
+  if(typeof pend==='string'){const pl=_colapsarDias(JSON.parse(pend));if(Array.isArray(pl)){_unirConAlmacen(k,pl);return pl}}
+  const r=localStorage.getItem(k);const arr=_colapsarDias(r?JSON.parse(r):[]);
+  if(k!==userDaysKey()&&Array.isArray(arr))_anotarBase(k,arr);   // lo que se lee para modificar y escribir de otra caja es la base de la unión si ese guardado falla
+  return arr;
+}catch(e){return []}}
 function saveUserDaysFor(ctxId,cur,arr){
   const k='caja_user_days_v2::'+ctxId+'::'+cur;
   try{
     _sellarCambios(k,arr);
     if(!_escribirVerificado(k,JSON.stringify(arr)))return false;
-    if(k===userDaysKey())_anotarBase(k,arr);
+    _anotarBase(k,arr);
     return true;
   }catch(e){storageOK=false;try{_pendientes[k]=JSON.stringify(arr)}catch(_){}_avisoNoGuardo(e);return false}
 }
@@ -4008,7 +4052,9 @@ function saveDay(){
     if(!cm||!cm._preexisting)return;
     const a=num(cm.amt);if(a==null||a===0)return;
     const imp=Math.round((cm.type==='out'?-1:1)*Math.abs(a)*100)/100;
-    const i=_libres.findIndex(m=>_esContrapartidaDe(m,imp,(cm.note||'').trim()));
+    // El vínculo exacto (`cid`) manda: si ese crédito se editó (cambió el importe o el nombre) su efectivo sigue siendo suyo y no se lo puede quedar otro crédito nuevo.
+    let i=cm.cid?_libres.findIndex(m=>m&&m.cid===cm.cid):-1;
+    if(i<0)i=_libres.findIndex(m=>_esContrapartidaDe(m,imp,(cm.note||'').trim()));
     if(i>=0)_libres.splice(i,1);
   });
   const sinContrapartida=credNuevos.filter(cn=>{
@@ -4038,16 +4084,20 @@ function saveDay(){
   // que se editó, la otra = lo que hay ahora en memoria). Antes el borrador viejo reemplazaba el día entero y lo que la otra había cargado desaparecía.
   let recFinal=rec,unidoEditor=false;
   if(editIso&&edDiaBase){
-    const cur=userDays.find(d=>d&&d.iso===editIso);
+    const cur=_diaDeIso(userDays,editIso);   // la entrada con datos, no la primera de esa fecha (datos viejos pueden traer una lápida antes del día real)
     if(!cur||cur.empty){
       if(!confirm('Otra ventana eliminó o movió este día mientras lo editabas.\n\n¿Querés guardarlo igual con lo que tenés acá?'))return;
     }else if(_firmaDia(cur)!==_firmaDia(edDiaBase)){
       recFinal=_derivadosDia(_unirDia(edDiaBase,rec,cur));unidoEditor=true;
     }
   }
+  // Un movimiento con `cid` es la contrapartida de UN crédito de este día: si ningún crédito lo lleva (se borró la fila y se cargó otra igual), el vínculo quedó huérfano y
+  // «borrar el crédito» ya no sabía que ese efectivo era suyo (decía «la caja no cambia» y dejaba el egreso vivo): se le saca el `cid` y el vínculo vuelve a ser por concepto.
+  const _cidsVivos=new Set((recFinal.credMovs||[]).map(x=>x&&x.cid).filter(Boolean));
+  recFinal.movs=(recFinal.movs||[]).map(m=>{if(m&&m.cid&&!_cidsVivos.has(m.cid)){const o=Object.assign({},m);delete o.cid;return o}return m});
   userDays=userDays.filter(d=>!(d&&d.empty&&d.iso===iso));
   if(editIso){
-    const idx=userDays.findIndex(d=>d.iso===editIso);
+    const idx=userDays.findIndex(d=>d&&d.iso===editIso);
     if(editIso!==iso){
       // Cambió la fecha: el día viejo se deja como LÁPIDA (como al borrarlo); si no, una ventana que todavía lo tenga lo devolvería y el movimiento quedaría en dos fechas.
       if(idx>=0)userDays[idx]=_diaLapida(editIso);else userDays.push(_diaLapida(editIso));
@@ -4130,6 +4180,8 @@ function closeEditor(){document.getElementById('edOverlay').classList.remove('on
 document.getElementById('newDayBtn').onclick=()=>openEditor(null);
 
 /* ============ toast ============ */
+// Aviso (no confirmación): sin tilde de éxito, en rojo y más tiempo en pantalla.
+function toastAviso(msg){let t=document.getElementById('toastAviso');if(!t){t=document.createElement('div');t.id='toastAviso';t.setAttribute('role','alert');t.style.cssText='position:fixed;bottom:26px;left:50%;transform:translateX(-50%) translateY(20px);background:#b42318;color:#fff;font-weight:700;padding:13px 22px;border-radius:12px;z-index:310;box-shadow:var(--shadow);opacity:0;transition:.3s;font-size:14px;max-width:88vw;text-align:center';document.body.appendChild(t)}t.textContent='⚠️ '+msg;requestAnimationFrame(()=>{t.style.opacity=1;t.style.transform='translateX(-50%) translateY(0)'});clearTimeout(t._t);t._t=setTimeout(()=>{t.style.opacity=0;t.style.transform='translateX(-50%) translateY(20px)'},8000)}
 function toast(msg){let t=document.getElementById('toast');if(!t){t=document.createElement('div');t.id='toast';t.style.cssText='position:fixed;bottom:26px;left:50%;transform:translateX(-50%) translateY(20px);background:linear-gradient(135deg,var(--gold),#a8771f);color:#1a1206;font-weight:700;padding:13px 22px;border-radius:12px;z-index:300;box-shadow:var(--shadow);opacity:0;transition:.3s;font-size:14px;max-width:88vw;text-align:center';document.body.appendChild(t)}t.textContent='✓ '+msg;requestAnimationFrame(()=>{t.style.opacity=1;t.style.transform='translateX(-50%) translateY(0)'});clearTimeout(t._t);t._t=setTimeout(()=>{t.style.opacity=0;t.style.transform='translateX(-50%) translateY(20px)'},3000)}
 
 /* ============ backup ============ */
@@ -4142,7 +4194,7 @@ function toast(msg){let t=document.getElementById('toast');if(!t){t=document.cre
 // ahora hay un modal picker: tildás qué empresas/proyectos entran en el
 // archivo (todas por default) en vez de que sea todo o nada.
 function openBackupPicker(){
-  const rows=contexts.map(c=>({c,days:loadUserDaysFor(c.id,'ARS').length+loadUserDaysFor(c.id,'USD').length}));
+  const rows=contexts.map(c=>({c,days:_nReales(c.id,'ARS')+_nReales(c.id,'USD')}));
   document.getElementById('modal').innerHTML=`
     <div class="mtop"><div class="dd">${ic('save',24)}</div>
       <div><h3>Elegir qué respaldar</h3><div class="msub">Tildá las empresas/proyectos que querés incluir en el archivo .json.</div></div>
@@ -4176,7 +4228,7 @@ function openBackupPicker(){
     const selected=itemChks().filter(c=>c.checked).map(c=>c.value);
     if(!selected.length){err.textContent='Tildá al menos una empresa/proyecto.';return}
     const selCtx=contexts.filter(c=>selected.includes(c.id));
-    const totalDays=selCtx.reduce((s,c)=>s+loadUserDaysFor(c.id,'ARS').length+loadUserDaysFor(c.id,'USD').length,0);
+    const totalDays=selCtx.reduce((s,c)=>s+_nReales(c.id,'ARS')+_nReales(c.id,'USD'),0);
     if(!totalDays){err.textContent='No hay ningún día cargado en lo que tildaste.';return}
     const data={};
     selCtx.forEach(c=>{data[c.id]={ARS:loadUserDaysFor(c.id,'ARS'),USD:loadUserDaysFor(c.id,'USD')}});
@@ -4212,15 +4264,21 @@ document.getElementById('importFile').onchange=e=>{
           // movimientos). Antes ganaba siempre el archivo, así que importar un
           // respaldo viejo borraba lo cargado después en este dispositivo.
           const map={};loadUserDaysFor(ctxId,cur).forEach(d=>{if(d&&d.iso)map[d.iso]=d});
-          arr.forEach(d=>{if(d&&d.iso&&d.src==='user'){map[d.iso]=_elegirDia(map[d.iso],d);days++}});
+          arr.forEach(d=>{if(d&&d.iso&&d.src==='user'){
+            const ya=map[d.iso];
+            // Restaurar un respaldo es pedir EXPRESAMENTE esos días: contra una lápida (día borrado o movido) gana el día del archivo; si no, la lápida —con sello más nuevo— lo borraba de nuevo.
+            map[d.iso]=(ya&&ya.empty&&!d.empty)?d:_elegirDia(ya,d);
+            if(map[d.iso]===d)days++;
+          }});
           saveUserDaysFor(ctxId,cur,Object.keys(map).sort().map(k=>map[k]));
         });
       });
-      parsed.contexts.forEach(c=>{if(c&&c.id&&!contexts.some(x=>x.id===c.id))contexts.push({id:c.id,empresa:c.empresa,proyecto:c.proyecto})});
+      // Un proyecto o préstamo que se borró y vuelve con el respaldo lleva sello NUEVO: más reciente que su lápida, así que el próximo cruce con la nube no lo vuelve a borrar.
+      parsed.contexts.forEach(c=>{if(c&&c.id&&!contexts.some(x=>x.id===c.id))contexts.push({id:c.id,empresa:c.empresa,proyecto:c.proyecto,mod:Date.now()})});
       saveContexts();
       if(Array.isArray(parsed.loans)){
         const ids=new Set(loans.map(l=>l.id));
-        parsed.loans.forEach(l=>{if(l&&l.id&&!ids.has(l.id))loans.push(l)});
+        parsed.loans.forEach(l=>{if(l&&l.id&&!ids.has(l.id))loans.push(Object.assign({},l,{mod:Date.now()}))});
         saveLoans();
       }
       userDays=loadUser();renderCtxSelectors();renderAll();
@@ -4484,7 +4542,8 @@ if('serviceWorker' in navigator){
 /* ============ Excel (.xlsx real, multi-hoja, sin librerías) ============ */
 function dlBytes(name,bytes,mime){const blob=new Blob([bytes],{type:mime||'application/octet-stream'});const u=URL.createObjectURL(blob);const a=document.createElement('a');a.href=u;a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(u);a.remove()},120)}
 function num0(v){return typeof v==='number'&&isFinite(v)?v:(v==null||v===''?0:(parseFloat((''+v).replace(/[^\d.\-]/g,''))||0))}
-function allDaysFor(ctxId,cur){const map={};baseForCtx(ctxId,cur).forEach(d=>map[d.iso]=d);loadUserDaysFor(ctxId,cur).forEach(d=>map[d.iso]=d);return Object.values(map).sort((a,b)=>a.iso<b.iso?-1:a.iso>b.iso?1:0)}
+function _nReales(ctxId,cur){return loadUserDaysFor(ctxId,cur).filter(d=>d&&!d.empty).length}   // días con datos (las lápidas no cuentan)
+function allDaysFor(ctxId,cur){const map={};baseForCtx(ctxId,cur).forEach(d=>map[d.iso]=d);loadUserDaysFor(ctxId,cur).forEach(d=>map[d.iso]=d);return Object.values(map).filter(d=>d&&!d.empty).sort((a,b)=>a.iso<b.iso?-1:a.iso>b.iso?1:0)}   // sin lápidas: en el Excel salían como un día con todo en 0
 const _CRC=(()=>{let t=[];for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=(c&1)?(0xEDB88320^(c>>>1)):(c>>>1);t[n]=c>>>0}return t})();
 function crc32(b){let c=0xFFFFFFFF;for(let i=0;i<b.length;i++)c=_CRC[(c^b[i])&0xFF]^(c>>>8);return (c^0xFFFFFFFF)>>>0}
 function _u16(n){return [n&255,(n>>8)&255]}
@@ -4576,7 +4635,11 @@ function cloudPayload(){
 }
 function applyRemote(d){
   _applyingRemote=true;
+  d=d||{};
   try{
+    // Lo que hay en el ALMACENAMIENTO manda sobre la memoria de esta ventana: otra ventana pudo cambiar proyectos, préstamos o lápidas y este evento todavía no se procesó
+    // (con la memoria vieja, una subida atrasada de la nube resucitaba lo que la otra había borrado o borraba lo que había creado).
+    try{contexts=loadContexts();loans=loadLoans();_mergeDelMap(delContexts,loadDelMap(DELCTX_KEY));_mergeDelMap(delLoans,loadDelMap(DELLOAN_KEY))}catch(_){}
     // Absorber las lápidas remotas SIN perder las locales pendientes (fusión por-máximo).
     _mergeDelMap(delContexts,d.delContexts);_mergeDelMap(delLoans,d.delLoans);saveDelMaps();
     // La nube NO pisa lo local: se FUSIONA, con el mismo criterio que ya usa la subida
@@ -4587,13 +4650,15 @@ function applyRemote(d){
     //    caja que no se está mirando se escribe local y la pisaba la nube);
     //  · un día borrado volvía a aparecer, porque la lápida de deleteDay() se pisaba
     //    con la versión viva que seguía en la nube.
-    const fus=fusionarCajas(fullBackupPayload(),d||{});
-    if(Array.isArray(fus.contexts)&&fus.contexts.length)localStorage.setItem('caja_contexts_v1',JSON.stringify(fus.contexts));
+    const fus=fusionarCajas(Object.assign(fullBackupPayload(),{delContexts,delLoans}),d);   // con las lápidas LOCALES: sin ellas, lo que este equipo borró volvía con lo que trae la nube
+    // Cada clave se escribe CON comprobación y por separado: si una falla (memoria llena) las demás igual se escriben, y lo que no entró queda como pendiente y avisado
+    // (antes un solo try/catch se tragaba el error, dejaba el resto sin escribir y el barrido de préstamos huérfanos borraba patas válidas).
+    if(Array.isArray(fus.contexts)&&fus.contexts.length)_escribirVerificado('caja_contexts_v1',JSON.stringify(fus.contexts));
     if(fus.data&&typeof fus.data==='object')Object.keys(fus.data).forEach(id=>['ARS','USD'].forEach(cur=>{
       const arr=(fus.data[id]||{})[cur];
-      if(Array.isArray(arr))localStorage.setItem('caja_user_days_v2::'+id+'::'+cur,JSON.stringify(arr));
+      if(Array.isArray(arr))_escribirVerificado('caja_user_days_v2::'+id+'::'+cur,JSON.stringify(arr));
     }));
-    if(Array.isArray(fus.loans))localStorage.setItem('caja_loans_v1',JSON.stringify(fus.loans));
+    if(Array.isArray(fus.loans))_escribirVerificado('caja_loans_v1',JSON.stringify(fus.loans));
   }catch(e){}
   try{contexts=loadContexts();loans=loadLoans();if(!contexts.some(c=>c.id===activeContextId))activeContextId=contexts[0].id;userDays=loadUser();_barrerPrestamosHuerfanos();renderCtxSelectors();renderAll();}catch(e){}
   _applyingRemote=false;
@@ -4670,6 +4735,7 @@ function fusionarCajas(local,remoto){
   Object.keys(local.data||{}).forEach(k=>ids[k]=1);
   Object.keys(remoto.data||{}).forEach(k=>ids[k]=1);
   Object.keys(ids).forEach(id=>{
+    if(delC[id]!=null&&!out.contexts.some(c=>c.id===id))return;   // proyecto BORRADO: la nube conserva sus días, pero no vuelven a crearse sus claves ni los hereda un proyecto nuevo
     out.data[id]={};
     ['ARS','USD'].forEach(cur=>{
       const porIso={};
@@ -5024,19 +5090,27 @@ window.addEventListener('storage',function(e){
     if(e.key===userDaysKey()){
       if(_pendientes[e.key]!==undefined)return;   // el último guardado de esta caja falló: lo que hay en memoria es lo único completo, no se pisa (se une al próximo guardado)
       const abierto=(editIso&&document.getElementById('edOverlay').classList.contains('on'))?editIso:null;
-      const antes=abierto?_firmaDia(userDays.find(d=>d&&d.iso===abierto)):null;
+      const antes=abierto?_firmaDia(_diaDeIso(userDays,abierto)):null;
       userDays=loadUser();cascadeChain(activeContextId,CUR,userDays);renderAll();
       _repintarDetalleCreditos();
-      const cambioAbierto=abierto&&_firmaDia(userDays.find(d=>d&&d.iso===abierto))!==antes;
-      toast(cambioAbierto?'Otra ventana modificó el día que estás editando: al guardar se suma a lo tuyo':'Se actualizó con lo que cargaste en otra ventana de la Caja');
+      const cambioAbierto=abierto&&_firmaDia(_diaDeIso(userDays,abierto))!==antes;
+      if(cambioAbierto)toastAviso('Otra ventana modificó el día que estás editando: al guardar se suma a lo tuyo.');   // es un aviso, no una confirmación: queda más tiempo y sin tilde
+      else toast('Se actualizó con lo que cargaste en otra ventana de la Caja');
     }else if(e.key==='caja_contexts_v1'||e.key==='caja_loans_v1'){
       const antes=activeContextId;
       contexts=loadContexts();loans=loadLoans();
+      _mergeDelMap(delContexts,loadDelMap(DELCTX_KEY));_mergeDelMap(delLoans,loadDelMap(DELLOAN_KEY));   // las lápidas de la otra ventana también: si no, una subida vieja de la nube resucitaba lo que ella borró
       if(!contexts.some(c=>c.id===activeContextId))activeContextId=contexts[0].id;
       // Si el proyecto activo ya no existe (lo borraron en otra ventana) esta pasa a OTRA caja: hay que traer SUS días, no seguir con los del borrado
       // (si no, el próximo guardado escribiría los días de una caja sobre la otra).
-      if(activeContextId!==antes){try{localStorage.setItem(ACTIVE_CTX_KEY,activeContextId)}catch(_){}userDays=loadUser();cascadeChain(activeContextId,CUR,userDays);closeModal();closeEditor()}
+      if(activeContextId!==antes){
+        const teniaAbierto=document.getElementById('edOverlay').classList.contains('on');
+        try{localStorage.setItem(ACTIVE_CTX_KEY,activeContextId)}catch(_){}userDays=loadUser();cascadeChain(activeContextId,CUR,userDays);closeModal();closeEditor();
+        toastAviso('Otra ventana eliminó el proyecto en el que estabas: ahora ves «'+ctxLabel(activeContext())+'».'+(teniaAbierto?' Se cerró lo que estabas editando.':''));
+      }
       renderCtxSelectors();renderAll();
+      _repintarDetalleCreditos();
+      try{if(currentView==='loans')renderLoans()}catch(_){}
     }
   }catch(_){}
 });
@@ -5045,6 +5119,7 @@ function _repintarDetalleCreditos(){
   try{
     const ov=document.getElementById('overlay'),h=document.querySelector('#modal .mtop h3');
     if(ov&&ov.classList.contains('on')&&h&&/Detalle de créditos a cobrar/.test(h.textContent))renderCreditDetailModal();
+    else if(ov&&ov.classList.contains('on')&&h&&/Créditos sin movimiento de caja/.test(h.textContent))openAuditCreditos();   // sus botones también van por posición
   }catch(_){}
 }
 (function(){const _si=localStorage.setItem.bind(localStorage);localStorage.setItem=function(k,v){_si(k,v);try{if(!_applyingRemote&&/^caja_(contexts_v1|user_days_v2|loans_v1)/.test(k))schedulePush()}catch(e){}}})();
@@ -5086,7 +5161,7 @@ async function scheduleArqueoNotif(){
     if(!notifEnabled())return;
     const perm=await LN.checkPermissions();
     if(perm.display!=='granted')return; // no interrumpimos con el prompt acá — eso pasa solo al activarlo desde el modal
-    if(userDays.some(d=>d.iso===todayIso()))return; // hoy ya está cargado en la caja activa, nada que avisar
+    if(userDays.some(d=>d&&!d.empty&&d.iso===todayIso()))return; // hoy ya está cargado en la caja activa, nada que avisar (una lápida de hoy no cuenta)
     const hour=notifHour(),now=new Date();
     let at=new Date(now.getFullYear(),now.getMonth(),now.getDate(),hour,0,0,0);
     if(at<=now)at.setDate(at.getDate()+1);
@@ -5151,6 +5226,12 @@ if(!storageOK)setTimeout(()=>toast('Aviso: este entorno no guarda cambios al rec
    jornada sin enterarte. En una máquina normal con sincronización andando esto
    NO molesta: _nubeError está vacío y el aviso no aparece. */
 window.addEventListener('beforeunload',function(e){
+  // Lo que NO se pudo escribir en este equipo sólo vive en la memoria de esta ventana: cerrarla o recargarla lo pierde (aunque se haya cerrado la barra roja).
+  if(Object.keys(_pendientes).length){
+    e.preventDefault();
+    e.returnValue = 'Hay cambios que no se pudieron guardar en este equipo y sólo están en esta ventana. Si la cerrás o la recargás ahora, se pierden.';
+    return e.returnValue;
+  }
   if(_pushPendiente && _nubeError){
     e.preventDefault();
     e.returnValue = 'Tenés cambios que todavía no se guardaron en la nube. Si cerrás ahora, podrías perderlos.';
