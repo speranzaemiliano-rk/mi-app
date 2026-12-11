@@ -172,7 +172,10 @@ for (const cur of ['USD', 'ARS']) {
     await llenarFx(p, '1000', '1200'); await guardar(p);
     const ars = await p.evaluate(f => JSON.parse(localStorage.getItem('caja_user_days_v2::fk::ARS')).filter(d => d.iso === f || d.iso === '2026-10-01'), F);
     const visible = await p.evaluate(() => days.filter(d => !d.empty).map(d => d.iso + ':' + d.sf));
-    ok('mover un día a una fecha con lápida + cambio de divisa: el día no desaparece y tiene el cobro y los pesos', ars.length === 1 && ars[0].iso === F && ars[0].movs.some(m => m.imp === 800000) && ars[0].movs.some(m => m.imp === 1200000) && visible.some(x => x.startsWith(F)), JSON.stringify({ ars, visible }));
+    // Desde la v131 cambiar la fecha de un día deja una LÁPIDA en la fecha vieja (para que una ventana desactualizada no lo devuelva): hay una sola entrada en la fecha nueva y la vieja queda como lápida.
+    const nuevo = ars.filter(d => d.iso === F), vivos = ars.filter(d => !d.empty);
+    ok('mover un día a una fecha con lápida + cambio de divisa: el día no desaparece y tiene el cobro y los pesos', nuevo.length === 1 && vivos.length === 1 && vivos[0].iso === F && vivos[0].movs.some(m => m.imp === 800000) && vivos[0].movs.some(m => m.imp === 1200000) && visible.some(x => x.startsWith(F)), JSON.stringify({ ars, visible }));
+    ok('y la fecha de la que se movió queda como lápida (no se ve ni se devuelve)', ars.some(d => d.iso === '2026-10-01' && d.empty) && !visible.some(x => x.startsWith('2026-10-01')), JSON.stringify({ ars, visible }));
     await ctx.close();
   }
 }

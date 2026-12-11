@@ -309,6 +309,11 @@ const ENTRE = (ms) => new Promise(r => setTimeout(r, ms));
   await B.evaluate(([i]) => { openEditor(days.find(d => d.iso === i)); document.getElementById('f_si').value = '7000'; saveDay(); }, [D1]); await B.waitForTimeout(300);
   g = await leer(B); const d1 = g.find(d => d.iso === D1);
   ok('K2 si yo cambié el saldo inicial y la otra tocó un movimiento de ese día: quedan las dos cosas', d1.si === 7000 && d1.credMovs.length === 1 && d1.movs.length === 2, JS(d1));
+  c = await contexto(semD(base())); A = await abrir(c); B = await abrir(c); await congelar(B);
+  await A.evaluate(([i]) => { openEditor(days.find(d => d.iso === i)); document.getElementById('f_si').value = '5000'; saveDay(); }, [D1]); await A.waitForTimeout(300);
+  await B.evaluate(([i]) => aplicarAjusteCreditoHoy(i, 10, 'Rocio', true, 'Adelanto'), [D1]); await B.waitForTimeout(300);
+  g = await leer(B); const d1b = g.find(d => d.iso === D1);
+  ok('K3 el saldo inicial que cambió la otra ventana y un movimiento mío en el MISMO día: quedan los dos', d1b.si === 5000 && d1b.credMovs.length === 1 && g[1].si === d1b.sf, JS(g.map(d => [d.iso, d.si, d.sf])));
   await c.close();
 }
 
@@ -336,6 +341,7 @@ const ENTRE = (ms) => new Promise(r => setTimeout(r, ms));
   const resp = JSON.parse(fs.readFileSync(await desc.path(), 'utf8'));
   ok('L4 el respaldo de pantalla trae también lo que no se pudo escribir en la otra moneda, la otra empresa y los préstamos', (resp.data.fk.USD || []).some(x => (x.movs || []).some(m => m.imp === 100)) && (resp.data.ot.ARS || []).some(x => (x.movs || []).some(m => m.imp === 50000)) && resp.loans.length === 1, JS({ usd: resp.data.fk.USD && resp.data.fk.USD.length, ot: resp.data.ot.ARS && resp.data.ot.ARS.length, loans: resp.loans.length }));
   ok('L5 el barrido de préstamos «huérfanos» NO borra las patas mientras la lista de préstamos no se pudo guardar', await A.evaluate(() => _barrerPrestamosHuerfanos() === false) && await A.evaluate(iso => userDays.some(d => d.iso === iso && d.movs.some(m => /^PRESTAMO#/.test(m.ref || ''))), ISO));
+  ok('L5b aun con la lista de préstamos vacía en memoria, el barrido no corre mientras la de préstamos esté sin guardar', await A.evaluate(() => { const guardada = loans; loans = []; const r = _barrerPrestamosHuerfanos(); loans = guardada; return r === false; }) && await A.evaluate(iso => userDays.some(d => d.iso === iso && d.movs.some(m => /^PRESTAMO#/.test(m.ref || ''))), ISO));
   await A.evaluate(() => document.querySelector('#noGuardoBar button[aria-label="Cerrar este aviso"]').click());   // por DOM: con el candado de cuenta visible un clic real caería sobre él
   ok('L6 el aviso se puede cerrar con la ✕', await A.evaluate(() => !document.getElementById('noGuardoBar')));
   await A.evaluate(iso => registerExchange(activeContext(), 'compra', 10, 12000, 'otra', iso), ISO);
