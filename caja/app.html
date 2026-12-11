@@ -1142,7 +1142,7 @@ function newContextId(empresa,proyecto){let base=slug(empresa)+'__'+slug(proyect
 })();
 let storageOK=true;
 function userDaysKey(){return 'caja_user_days_v2::'+activeContextId+'::'+CUR}
-function loadUser(){try{const r=localStorage.getItem(userDaysKey());return r?JSON.parse(r):[]}catch(e){storageOK=false;return []}}
+function loadUser(){try{const r=localStorage.getItem(userDaysKey());const arr=r?JSON.parse(r):[];_anotarBase(userDaysKey(),arr);return arr}catch(e){storageOK=false;return []}}
 /* Sella con la hora los días que realmente cambiaron respecto de lo ya guardado.
    Ese sello (d.mod) es lo que después usa la fusión con la nube para saber qué
    versión de un mismo día es la más nueva cuando se editó desde dos lugares.
@@ -1161,7 +1161,118 @@ function _sellarCambios(key,arr){
   });
   return arr;
 }
-function saveUser(){try{_sellarCambios(userDaysKey(),userDays);localStorage.setItem(userDaysKey(),JSON.stringify(userDays))}catch(e){storageOK=false}}
+/* ============ varias ventanas de la Caja a la vez ============
+   ⚠️ Todas las ventanas (la app instalada, una pestaña del navegador, «Ir a Caja» abierto dos veces) comparten el MISMO localStorage pero cada una trabaja con
+   SU copia en memoria, y `saveUser()` escribe la copia entera. Con dos ventanas abiertas la segunda en guardar pisaba lo que había guardado la primera: la
+   que había cargado la devolución la seguía viendo en la lista (memoria) pero el total salía del almacenamiento (sin ella), y al reabrir había desaparecido.
+   Ahora (1) cada ventana recuerda lo último que leyó o escribió de cada día (`_baseDias`), (2) antes de guardar junta lo que otra ventana guardó mientras
+   tanto —un día que sólo cambió la otra se adopta; uno que cambiaron las dos se UNE entrada por entrada (tres vías: base, esta ventana, la otra)—, (3) las
+   ventanas se avisan por el evento `storage` y se actualizan solas, y (4) si un guardado falla o no queda leíble, se avisa en rojo en vez de callar. */
+const _baseDias={};
+/* <union-dias> */
+function _semDia(d){
+  if(!d||typeof d!=='object')return null;
+  // Sólo lo que carga una persona: lo derivado (si, sf, dif, cred…) se recalcula en cascada y no cuenta como «cambio».
+  return {iso:d.iso,empty:!!d.empty,movs:d.movs||[],credMovs:d.credMovs||[],fisMovs:d.fisMovs||[],caja:d.caja||[],chq:d.chq==null?null:d.chq,fis:d.fis==null?null:d.fis};
+}
+function _firmaDia(d){try{return JSON.stringify(_semDia(d))}catch(e){return null}}
+function _anotarBase(key,arr){
+  const m={};
+  if(Array.isArray(arr))arr.forEach(d=>{if(d&&d.iso)m[d.iso]=_firmaDia(d)});
+  _baseDias[key]=m;
+}
+// Unión de tres vías de una lista de entradas, como multiconjunto: queda lo de ESTA ventana, más lo que la otra AGREGÓ, menos lo que la otra QUITÓ.
+function _unirListas(base,mia,suya){
+  const k=x=>JSON.stringify(x);
+  const cuenta=a=>{const m=new Map();(a||[]).forEach(x=>{const q=k(x);m.set(q,(m.get(q)||0)+1)});return m};
+  const B=cuenta(base),S=cuenta(suya),delta=new Map();
+  S.forEach((n,q)=>delta.set(q,n-(B.get(q)||0)));
+  B.forEach((n,q)=>{if(!S.has(q))delta.set(q,-n)});
+  const quitar=new Map();delta.forEach((d,q)=>{if(d<0)quitar.set(q,-d)});
+  const res=[];
+  (mia||[]).forEach(x=>{const q=k(x),r=quitar.get(q)||0;if(r>0){quitar.set(q,r-1);return}res.push(x)});
+  (suya||[]).forEach(x=>{const q=k(x),d=delta.get(q)||0;if(d>0){res.push(x);delta.set(q,d-1)}});
+  return res;
+}
+// Une UN día que cambiaron las dos ventanas. `base` = lo que ambas conocían (puede faltar si el día lo crearon las dos por separado).
+function _unirDia(base,mia,suya){
+  const b=base||{movs:[],credMovs:[],fisMovs:[],caja:[],chq:null,fis:null};
+  const res={...mia};
+  ['movs','credMovs','fisMovs','caja'].forEach(c=>{res[c]=_unirListas(b[c],mia[c],suya[c])});
+  ['chq','fis'].forEach(c=>{
+    const igual=(JSON.stringify(mia[c]==null?null:mia[c])===JSON.stringify(b[c]==null?null:b[c]));
+    if(igual&&suya[c]!==undefined)res[c]=suya[c];       // esta ventana no lo tocó: manda la otra
+  });
+  res.empty=!!(mia.empty&&suya.empty);                   // una lápida nunca se come un día con datos (ni al revés)
+  return res;
+}
+/* </union-dias> */
+function _derivadosDia(d){
+  _normDia(d);
+  d.credAdj=Math.round((d.credMovs||[]).reduce((s,x)=>s+(x&&x.imp||0),0)*100)/100;
+  _recalcTotalesDia(d);
+  return d;
+}
+// Antes de escribir: junta lo que OTRA ventana guardó en `key` desde que esta lo leyó. Devuelve cuántos días adoptó o unió.
+function _unirConAlmacen(key,arr){
+  const base=_baseDias[key];
+  if(!base||!Array.isArray(arr))return 0;
+  let guardado;
+  try{guardado=JSON.parse(localStorage.getItem(key)||'[]')}catch(e){return 0}
+  if(!Array.isArray(guardado))return 0;
+  let n=0;
+  guardado.forEach(sd=>{
+    if(!sd||!sd.iso)return;
+    const fs=_firmaDia(sd),fb=base[sd.iso];
+    if(fs===fb)return;                                   // lo guardado no cambió desde lo que esta ventana ya conocía
+    const idx=arr.findIndex(d=>d&&d.iso===sd.iso);
+    if(idx<0){arr.push(sd);n++;return}                   // un día que cargó otra ventana y esta no tiene
+    const md=arr[idx],fm=_firmaDia(md);
+    if(fm===fs)return;                                   // ya dicen lo mismo
+    if(fm===fb){arr[idx]=sd;n++;return}                  // esta ventana no lo tocó: manda lo guardado
+    let bd=null;try{bd=fb?JSON.parse(fb):null}catch(e){}
+    arr[idx]=_derivadosDia(_unirDia(bd,md,sd));n++;      // las dos lo cambiaron: se unen, no se pisan
+  });
+  return n;
+}
+function _avisoNoGuardo(e){
+  try{
+    let b=document.getElementById('noGuardoBar');
+    if(!b){
+      b=document.createElement('div');b.id='noGuardoBar';
+      b.style.cssText='position:fixed;top:0;left:0;right:0;z-index:400;background:#b42318;color:#fff;padding:12px 16px;font-weight:600;font-size:14px;display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;text-align:center';
+      document.body.appendChild(b);
+    }
+    const cuota=e&&(e.name==='QuotaExceededError'||/quota/i.test(String(e.message||'')));
+    b.innerHTML='⚠️ No se pudieron guardar tus cambios en este equipo'+(cuota?' (la memoria del navegador está llena)':'')+'. <b>No cierres ni recargues esta ventana.</b> '
+      +'<button type="button" style="background:#fff;color:#b42318;border:0;border-radius:8px;padding:6px 12px;font-weight:700;cursor:pointer" onclick="descargarRespaldoPantalla()">Descargar un respaldo de lo que ves</button>';
+  }catch(_){}
+}
+function _ocultarAvisoNoGuardo(){try{const b=document.getElementById('noGuardoBar');if(b)b.remove()}catch(_){}}
+// Respaldo de lo que HAY EN PANTALLA (memoria) para la caja activa: si el almacenamiento falla, el respaldo normal (que lee de ahí) no lo incluiría.
+function descargarRespaldoPantalla(){
+  try{
+    const raw=fullBackupPayload();
+    raw.data[activeContextId]=Object.assign({},raw.data[activeContextId]||{},{[CUR]:userDays});
+    const blob=new Blob([JSON.stringify(raw)],{type:'application/json'});
+    const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='caja-respaldo-pantalla-'+todayIso()+'.json';
+    document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},500);
+  }catch(e){alert('No se pudo armar el respaldo: '+((e&&e.message)||e))}
+}
+function saveUser(){
+  const key=userDaysKey();
+  try{
+    const unidos=_unirConAlmacen(key,userDays);
+    if(unidos)cascadeChain(activeContextId,CUR,userDays);
+    _sellarCambios(key,userDays);
+    const txt=JSON.stringify(userDays);
+    localStorage.setItem(key,txt);
+    if(localStorage.getItem(key)!==txt)throw new Error('lo guardado no coincide con lo escrito');   // un guardado que «anda» pero no queda leíble también es una pérdida
+    _anotarBase(key,userDays);
+    _ocultarAvisoNoGuardo();
+    if(unidos)setTimeout(()=>{try{toast('Se sumó lo que cargaste en otra ventana de la Caja')}catch(_){}},50);
+  }catch(e){storageOK=false;_avisoNoGuardo(e)}
+}
 let userDays=loadUser();
 
 /* ============ state + derived ============ */
@@ -2355,7 +2466,7 @@ function _vivoTrasLapida(item,delMap){if(!item||!item.id)return false;const d=de
 
 function ctxLabel(c){return c.empresa+' / '+c.proyecto}
 function loadUserDaysFor(ctxId,cur){try{const r=localStorage.getItem('caja_user_days_v2::'+ctxId+'::'+cur);return r?JSON.parse(r):[]}catch(e){return []}}
-function saveUserDaysFor(ctxId,cur,arr){try{const k='caja_user_days_v2::'+ctxId+'::'+cur;_sellarCambios(k,arr);localStorage.setItem(k,JSON.stringify(arr))}catch(e){}}
+function saveUserDaysFor(ctxId,cur,arr){try{const k='caja_user_days_v2::'+ctxId+'::'+cur;_sellarCambios(k,arr);const txt=JSON.stringify(arr);localStorage.setItem(k,txt);if(localStorage.getItem(k)!==txt)throw new Error('lo guardado no coincide con lo escrito');if(k===userDaysKey())_anotarBase(k,arr)}catch(e){storageOK=false;_avisoNoGuardo(e)}}
 function baseForCtx(ctxId,cur){return (ctxId==='default'&&cur==='ARS')?BASE_SEED:[]}
 // Recorre los días REALES (no vacíos) en orden cronológico y, si el saldo inicial
 // de alguno cargado por vos (día manual o generado por un préstamo) quedó
@@ -2459,7 +2570,9 @@ function _correrHistoricoPorUser(daysSorted, baseByIso){
 // TODAS las empresas/proyectos y monedas a la vez. loadUserDaysFor() siempre
 // relee de localStorage, así que esto nunca pisa el estado de la caja activa.
 function ctxRealDays(ctxId,cur){
-  const ud=loadUserDaysFor(ctxId,cur);
+  // La caja ACTIVA se lee de lo que hay en pantalla (la misma fuente que los renglones del detalle de créditos): con el total sacado del almacenamiento y los
+  // renglones de la memoria, cualquier desfasaje entre las dos dejaba un total que no coincidía con la lista que tenía abajo.
+  const ud=(ctxId===activeContextId&&cur===CUR)?userDays.slice():loadUserDaysFor(ctxId,cur);
   cascadeChain(ctxId,cur,ud);
   const baseArr=baseForCtx(ctxId,cur),baseByIso={};baseArr.forEach(d=>baseByIso[d.iso]=d);
   const map={};baseArr.forEach(d=>map[d.iso]={...d});ud.forEach(d=>map[d.iso]={...d});
@@ -4794,6 +4907,20 @@ document.getElementById('syncBtn').onclick=abrirCuenta;
 /* Interceptar guardados locales para empujar a la nube (no invasivo) */
 // Ojo: NO se filtra por _syncReady acá. Si la nube todavía no está lista, el cambio
 // tiene que quedar marcado como pendiente igual — filtrarlo era perderlo para siempre.
+/* Otra ventana de la Caja guardó algo: esta se actualiza sola (si no, seguiría con su copia vieja y la próxima vez que guarde la pisaría). */
+window.addEventListener('storage',function(e){
+  try{
+    if(_applyingRemote||!e.key||e.storageArea!==localStorage)return;
+    if(e.key===userDaysKey()){
+      userDays=loadUser();cascadeChain(activeContextId,CUR,userDays);renderAll();
+      toast('Se actualizó con lo que cargaste en otra ventana de la Caja');
+    }else if(e.key==='caja_contexts_v1'||e.key==='caja_loans_v1'){
+      contexts=loadContexts();loans=loadLoans();
+      if(!contexts.some(c=>c.id===activeContextId))activeContextId=contexts[0].id;
+      renderCtxSelectors();renderAll();
+    }
+  }catch(_){}
+});
 (function(){const _si=localStorage.setItem.bind(localStorage);localStorage.setItem=function(k,v){_si(k,v);try{if(!_applyingRemote&&/^caja_(contexts_v1|user_days_v2|loans_v1)/.test(k))schedulePush()}catch(e){}}})();
 
 /* ============ notificación diaria de arqueo (app nativa) ============ */
