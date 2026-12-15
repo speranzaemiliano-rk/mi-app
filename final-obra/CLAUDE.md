@@ -14,9 +14,11 @@ Contexto para trabajar dentro de `final-obra/`. Se carga solo cuando Claude Code
 rubros[rid]    = { nombre, color, orden, m }
 entidades[eid] = { tipo:'unidad'|'comun'|'entrega', nombre, piso, icono, orden, del, m, limpieza, limpiezaPor, limpiezaCuando, cc, ccf, ccq, ccn, cp }
 items[iid]     = { ent, rubro, texto, ok, orden, del, m, resp, por, cuando, com }
-personas[pid]  = { nombre, email, del, m }          ← responsables
+personas[pid]  = { nombre, email, rubro, del, m }   ← responsables (rubro = gremio, id de rubros)
 fotos[fid]     = { item, ent, rubro, nota, mime, por, del, m }   ← sólo la ficha
 ```
+
+**Rubro del responsable** (`final-obra-v27`): cada persona puede llevar `rubro` (su gremio, id de `rubros`), elegido en el cuadro «Responsable» al cargarla o, para quien ya está asignado, en «Rubro de …». Se guarda sólo si hay uno (vacío saca la clave, `ponerRubroPersona`) y tiene que estar en `normPersona` (está). No se ofrece `revprop`, que no es un gremio. `personaRubro(pid)` devuelve "" si el rubro se fusionó o está en la papelera, así que esos casos se ven «sin rubro» sin tocar el dato. Al cargar a alguien desde una tarea de un gremio se propone el rubro de la tarea y la gente de ese gremio aparece primero. El rubro se muestra en los botones del cuadro, en «Avisar por mail» y va al contexto del asistente. Las reglas de Firebase no cambian (campo nuevo de `personas`).
 
 `resp` apunta a `personas`; `por`/`cuando` los graba **el tilde**, no la edición: la pregunta que importa después es «¿quién controló esto?». Al destildar se limpian, para que no quede diciendo que alguien lo controló cuando ya no está hecho. Sin sesión abierta `por` queda vacío y `nombreDe("")` imprime «este equipo», así que igual queda constancia.
 
