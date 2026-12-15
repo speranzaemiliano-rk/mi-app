@@ -9,7 +9,7 @@ jobs:
   backup:
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # necesario para hacer push a la rama backups
+      contents: read
 
     steps:
       # ── Fecha ────────────────────────────────────────────────
@@ -54,9 +54,6 @@ jobs:
             .catch(e => { console.error('Error:', e.message); process.exit(1); });
           SCRIPT
 
-      - name: Comprimir backup
-        run: gzip -k backup-*.json
-
       # ── 1) Artefacto GitHub Actions (90 días) ────────────────
       - name: Subir artefacto
         uses: actions/upload-artifact@v4
@@ -65,55 +62,9 @@ jobs:
           path: backup-*.json
           retention-days: 90
 
-      # ── 2) Commit en rama backups (30 días de historial) ─────
-      - name: Guardar en rama backups
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          git clone "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" backups-repo
-          cd backups-repo
-
-          # Crear la rama backups si no existe (rama huérfana sin historial de main)
-          if git ls-remote --exit-code --heads origin backups > /dev/null 2>&1; then
-            git checkout backups
-          else
-            git checkout --orphan backups
-            git rm -rf . 2>/dev/null || true
-            echo "# Backups automáticos de Firebase Realtime Database" > README.md
-            echo "" >> README.md
-            echo "Generados por GitHub Actions cada 24 hs. Se mantienen los últimos 30 días." >> README.md
-            git add README.md
-            git config user.name  'github-actions[bot]'
-            git config user.email 'github-actions[bot]@users.noreply.github.com'
-            git commit -m "init: rama de backups automáticos"
-            git push origin backups
-          fi
-
-          # Copiar backup del día
-          cp ../backup-*.json .
-
-          # Eliminar backups de más de 30 días (por nombre de archivo)
-          python3 - << 'PY'
-          import os, glob
-          from datetime import datetime, timedelta
-          cutoff = datetime.now() - timedelta(days=30)
-          for f in glob.glob('backup-*.json'):
-              try:
-                  d = datetime.strptime(f, 'backup-%Y-%m-%d.json')
-                  if d < cutoff:
-                      os.remove(f)
-                      print(f'Eliminado backup antiguo: {f}')
-              except Exception:
-                  pass
-          PY
-
-          git config user.name  'github-actions[bot]'
-          git config user.email 'github-actions[bot]@users.noreply.github.com'
-          git add -A
-          git commit -m "backup: ${{ steps.fecha.outputs.date }}" || echo "Sin cambios"
-          git push origin backups
-
-      # ── 3) Mail con JSON comprimido adjunto ──────────────────
+      # ── 2) Mail de aviso (sin adjunto) ───────────────────────
+      # El respaldo pesa más de 300 MB y Gmail rechaza adjuntos de más de 25 MB,
+      # así que el mail solo avisa que el respaldo salió bien y dónde descargarlo.
       #
       # Secrets necesarios (configurar una sola vez en GitHub → Settings → Secrets):
       #   BACKUP_MAIL_USERNAME  → tu dirección de Gmail (ej: usuario@gmail.com)
@@ -135,17 +86,13 @@ jobs:
           body: |
             Backup automático de la base de datos (${{ vars.BRAND_NOMBRE || 'RK' }}) generado el ${{ steps.fecha.outputs.date }}.
 
-            El archivo comprimido (backup-${{ steps.fecha.outputs.date }}.json.gz) está adjunto.
-
-            También disponible en:
-            • GitHub Actions (90 días): https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
-            • Rama backups del repo:    https://github.com/${{ github.repository }}/tree/backups
+            Descargalo desde GitHub Actions (se guarda 90 días):
+            https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
             Para restaurar:
-            1. Descomprimí el .gz para obtener el .json
+            1. Descargá el artefacto y descomprimí el .zip para obtener el .json
             2. En la app → ⚙️ Configuración → Respaldo de Base de Datos → Restaurar desde respaldo
             3. Seleccioná el JSON y confirmá
-          attachments: backup-*.json.gz
         continue-on-error: true   # si los secrets de mail no están configurados, el resto del workflow sigue igual
 
       # ── Resumen ───────────────────────────────────────────────
@@ -156,9 +103,8 @@ jobs:
           echo "| Destino | Estado |" >> $GITHUB_STEP_SUMMARY
           echo "|---|---|" >> $GITHUB_STEP_SUMMARY
           echo "| Artefacto GitHub Actions (90 días) | ✅ |" >> $GITHUB_STEP_SUMMARY
-          echo "| Rama \`backups\` del repo (30 días) | ✅ |" >> $GITHUB_STEP_SUMMARY
-          echo "| Mail (si BACKUP_MAIL_USERNAME configurado) | ⚠️ ver paso anterior |" >> $GITHUB_STEP_SUMMARY
+          echo "| Mail de aviso (si BACKUP_MAIL_USERNAME configurado) | ⚠️ ver paso anterior |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### Cómo restaurar" >> $GITHUB_STEP_SUMMARY
-          echo "1. Descargá el JSON desde Artifacts o desde la rama \`backups\`." >> $GITHUB_STEP_SUMMARY
+          echo "1. Descargá el JSON desde Artifacts." >> $GITHUB_STEP_SUMMARY
           echo "2. App → ⚙️ Configuración → Respaldo → **Restaurar desde respaldo**." >> $GITHUB_STEP_SUMMARY
