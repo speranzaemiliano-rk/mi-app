@@ -111,6 +111,7 @@ td.acc{text-align:right;white-space:nowrap}
 #drop{position:absolute;inset:0;z-index:30;background:rgba(124,92,255,.10);
   border:2px dashed var(--acc);border-radius:14px;display:flex;align-items:center;
   justify-content:center;font-size:15px;font-weight:600;pointer-events:none}
+.cp.arrastrando,tr.doc.arrastrando{opacity:.45}
 .cp.dropin{background:rgba(124,92,255,.16);outline:2px dashed var(--acc);outline-offset:-2px;color:var(--ink)}
 
 /* ── Modales ── */
@@ -509,7 +510,8 @@ function pintarArbol(){
   var icoCarp = '<svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
   function fila(c, nivel){
     var sel = carpActual === c.id ? ' on' : '';
-    return '<div class="cp' + sel + '" style="padding-left:' + (8 + nivel * 13) + 'px" data-carp="' + esc(c.id) + '">' +
+    return '<div class="cp' + sel + '" style="padding-left:' + (8 + nivel * 13) + 'px" data-carp="' + esc(c.id) + '"' +
+      (puedeEditar ? ' draggable="true" title="Arrastrala sobre otra carpeta para moverla"' : '') + '>' +
       icoCarp +
       '<span class="nm">' + esc(c.nombre) + '</span>' +
       '<span class="ct">' + cuentaEn(c.id) + '</span>' +
@@ -589,7 +591,7 @@ function pintarAcciones(){
   el.innerHTML =
     '<button class="btn sm" id="aNuevaCarp">＋ Carpeta acá</button>' +
     '<button class="btn sm" id="aSubir">⬆ Subir a esta carpeta</button>' +
-    '<span style="font-size:11.5px;color:var(--ink3)">o arrastrá archivos o carpetas enteras a esta zona o a una carpeta de la izquierda · hasta ' + MAX_MB + ' MB cada archivo</span>';
+    '<span style="font-size:11.5px;color:var(--ink3)">o arrastrá archivos o carpetas desde la compu · hasta ' + MAX_MB + ' MB cada archivo · para ordenar, arrastrá una carpeta o un documento sobre otra carpeta de la izquierda</span>';
   document.getElementById('aNuevaCarp').onclick = function(){ nuevaCarpeta(carpActual); };
   document.getElementById('aSubir').onclick = elegirArchivos;
 }
@@ -606,7 +608,8 @@ function pintarLista(){
   var filas = lista.map(function(d){
     var e = d.ext || extDe(d.nombre);
     var carp = d.carpeta && carpetas[d.carpeta] ? carpetas[d.carpeta].nombre : '';
-    return '<tr class="doc" data-doc="' + esc(d.id) + '">' +
+    return '<tr class="doc" data-doc="' + esc(d.id) + '"' +
+      (puedeEditar ? ' draggable="true" title="Arrastralo sobre una carpeta de la izquierda para moverlo"' : '') + '>' +
       '<td><div class="nmdoc">' +
         '<span class="ext ' + claseExt(e) + '">' + esc((e || '?').toUpperCase().slice(0,4)) + '</span>' +
         '<span class="t"><b>' + esc(d.nombre) + '</b>' +
@@ -871,6 +874,138 @@ function _nombreDestino(destino){
     _soltar(e.dataTransfer, fila.dataset.carp || '');
   });
   document.addEventListener('dragend', function(){ marcar(null); sacarCapa(); });
+})();
+
+/* ── Mover carpetas y documentos arrastrándolos ─────────────────────────
+   Una carpeta del panel izquierdo se arrastra sobre otra carpeta (o sobre
+   «Todo el proyecto») y pasa a colgar de ella con todo lo que tiene adentro:
+   sólo cambia su `padre`, los documentos no se tocan. Un documento del
+   listado se arrastra sobre una carpeta de la izquierda: cambia su `carpeta`.
+   Es lo mismo que «Editar → Carpeta», pero sin abrir nada.
+
+   No se puede meter una carpeta dentro de sí misma ni de una de sus hijas
+   (quedaría colgando de un ciclo y desaparecería del árbol), y tampoco al
+   lado de otra con el mismo nombre (habría dos iguales y no se sabría cuál
+   es cuál). En esos casos el cursor muestra que no se puede soltar.
+   Mover una carpeta pide confirmar, porque se lleva todo lo que tiene; un
+   documento se mueve directo y se puede volver a arrastrar.
+   ─────────────────────────────────────────────────────────────────── */
+var _mueve = null;                      // { tipo: 'carp' | 'doc', id }
+function _estaDentroDe(id, ancestro){
+  var guard = 0;
+  while (id && guard++ < 60) {
+    if (id === ancestro) return true;
+    id = (carpetas[id] || {}).padre || '';
+  }
+  return false;
+}
+// '' si se puede soltar ahí; si no, el motivo.
+function _motivoNoMover(dest){
+  if (!_mueve) return 'nada';
+  dest = dest || '';
+  if (_mueve.tipo === 'doc') {
+    var d = docs[_mueve.id];
+    if (!d) return 'ya no existe';
+    return (d.carpeta || '') === dest ? 'ya está ahí' : '';
+  }
+  var c = carpetas[_mueve.id];
+  if (!c) return 'ya no existe';
+  if ((c.padre || '') === dest) return 'ya está ahí';
+  if (dest && _estaDentroDe(dest, _mueve.id)) return 'no se puede meter una carpeta dentro de sí misma';
+  var otra = _hijaLlamada(dest, c.nombre);
+  if (otra && otra !== _mueve.id) return 'ya hay una carpeta «' + (c.nombre || '') + '» ahí';
+  return '';
+}
+function moverCarpeta(id, dest){
+  var c = carpetas[id]; if (!c) return;
+  var n = cuentaEn(id), subs = 0;
+  (function contar(p){ hijasDe(p).forEach(function(h){ subs++; contar(h.id); }); })(id);
+  modal('<h3>¿Mover «' + esc(c.nombre) + '» a «' + esc(_nombreDestino(dest)) + '»?</h3>' +
+    '<div class="sub">Se lleva todo lo que tiene adentro: ' +
+      (n === 1 ? '1 documento' : n + ' documentos') +
+      (subs ? ' y ' + (subs === 1 ? '1 subcarpeta' : subs + ' subcarpetas') : '') + '.</div>' +
+    '<p style="font-size:12.5px;color:var(--ink3)">Si te equivocás, la volvés a arrastrar a donde estaba.</p>' +
+    '<div class="pie"><button class="btn" id="mvNo">Cancelar</button>' +
+    '<button class="btn pri" id="mvSi">Mover</button></div>');
+  document.getElementById('mvNo').onclick = cerrarModal;
+  document.getElementById('mvSi').onclick = function(){
+    cerrarModal();
+    db.ref(basePath() + '/carpetas/' + id).update({ padre: dest || '', mod: Date.now(), modPor: mail })
+      .then(function(){ aviso('«' + (c.nombre || '') + '» quedó en «' + _nombreDestino(dest) + '».'); })
+      .catch(function(e){ alert('No se pudo mover la carpeta.\n\n' + _txtError(e)); });
+  };
+}
+function moverDoc(id, dest){
+  var d = docs[id]; if (!d) return;
+  db.ref(basePath() + '/docs/' + id).update({ carpeta: dest || '', mod: Date.now(), modPor: mail })
+    .then(function(){ aviso('«' + (d.nombre || '') + '» quedó en «' + _nombreDestino(dest) + '».'); })
+    .catch(function(e){ alert('No se pudo mover el documento.\n\n' + _txtError(e)); });
+}
+
+(function moverArrastrando(){
+  var arbol = document.getElementById('arbolLista'), lista = document.getElementById('lista');
+  var marcada = null, origen = null;
+  function marcar(fila){
+    if (marcada === fila) return;
+    if (marcada) marcada.classList.remove('dropin');
+    marcada = fila;
+    if (fila) fila.classList.add('dropin');
+  }
+  function terminar(){
+    _mueve = null; marcar(null);
+    if (origen) { origen.classList.remove('arrastrando'); origen = null; }
+  }
+  function empezar(e, tipo, id, el, nombre){
+    _mueve = { tipo: tipo, id: id };
+    origen = el; el.classList.add('arrastrando');
+    try {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', nombre || '');
+    } catch (x) {}
+  }
+  arbol.addEventListener('dragstart', function(e){
+    var fila = e.target.closest && e.target.closest('[data-carp]');
+    if (!puedeEditar || !fila || !fila.dataset.carp) return;
+    var c = carpetas[fila.dataset.carp] || {};
+    empezar(e, 'carp', fila.dataset.carp, fila, c.nombre);
+  });
+  lista.addEventListener('dragstart', function(e){
+    var tr = e.target.closest && e.target.closest('tr[data-doc]');
+    if (!puedeEditar || !tr) return;
+    var d = docs[tr.dataset.doc] || {};
+    empezar(e, 'doc', tr.dataset.doc, tr, d.nombre);
+  });
+  arbol.addEventListener('dragover', function(e){
+    if (!_mueve) return;
+    var fila = e.target.closest && e.target.closest('[data-carp]');
+    if (!fila || _motivoNoMover(fila.dataset.carp)) {
+      marcar(null);
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+      return;
+    }
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    marcar(fila);
+  });
+  arbol.addEventListener('dragleave', function(e){
+    if (_mueve && (!e.relatedTarget || !arbol.contains(e.relatedTarget))) marcar(null);
+  });
+  arbol.addEventListener('drop', function(e){
+    if (!_mueve) return;
+    var fila = e.target.closest && e.target.closest('[data-carp]');
+    var m = _mueve;
+    e.preventDefault();
+    var motivo = fila ? _motivoNoMover(fila.dataset.carp) : 'nada';
+    terminar();
+    if (!fila) return;
+    if (motivo) { if (motivo !== 'ya está ahí' && motivo !== 'nada') aviso('No se puede: ' + motivo + '.'); return; }
+    if (m.tipo === 'carp') moverCarpeta(m.id, fila.dataset.carp || '');
+    else moverDoc(m.id, fila.dataset.carp || '');
+  });
+  // El árbol se rearma con cada cambio de la base: si la fila que se estaba
+  // arrastrando desaparece, dragend puede no llegar. Se limpia igual.
+  document.addEventListener('dragend', terminar);
+  window.addEventListener('drop', function(){ setTimeout(terminar, 0); });
 })();
 
 /* ── Armar la subida: qué entra, qué se saltea, qué carpetas se crean ── */
