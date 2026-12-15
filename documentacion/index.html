@@ -111,6 +111,7 @@ td.acc{text-align:right;white-space:nowrap}
 #drop{position:absolute;inset:0;z-index:30;background:rgba(124,92,255,.10);
   border:2px dashed var(--acc);border-radius:14px;display:flex;align-items:center;
   justify-content:center;font-size:15px;font-weight:600;pointer-events:none}
+.cp.dropin{background:rgba(124,92,255,.16);outline:2px dashed var(--acc);outline-offset:-2px;color:var(--ink)}
 
 /* ── Modales ── */
 #velo{position:fixed;inset:0;z-index:500;background:rgba(5,7,12,.72);
@@ -588,7 +589,7 @@ function pintarAcciones(){
   el.innerHTML =
     '<button class="btn sm" id="aNuevaCarp">＋ Carpeta acá</button>' +
     '<button class="btn sm" id="aSubir">⬆ Subir a esta carpeta</button>' +
-    '<span style="font-size:11.5px;color:var(--ink3)">o arrastrá los archivos a esta zona · hasta ' + MAX_MB + ' MB cada uno</span>';
+    '<span style="font-size:11.5px;color:var(--ink3)">o arrastrá archivos o carpetas enteras a esta zona o a una carpeta de la izquierda · hasta ' + MAX_MB + ' MB cada archivo</span>';
   document.getElementById('aNuevaCarp').onclick = function(){ nuevaCarpeta(carpActual); };
   document.getElementById('aSubir').onclick = elegirArchivos;
 }
@@ -598,7 +599,7 @@ function pintarLista(){
   if (!lista.length) {
     el.innerHTML = '<div class="vacio"><div class="big">🗂</div>' +
       (filtroTexto ? 'No hay documentos que coincidan con la búsqueda.'
-                   : 'Esta carpeta está vacía.' + (puedeEditar ? ' Arrastrá acá los archivos o usá «Subir».' : '')) +
+                   : 'Esta carpeta está vacía.' + (puedeEditar ? ' Arrastrá acá archivos o carpetas, o usá «Subir».' : '')) +
       '</div>';
     return;
   }
@@ -692,36 +693,375 @@ document.getElementById('btnSubir').onclick = elegirArchivos;
 document.getElementById('archivoInput').onchange = function(){
   var fs = Array.prototype.slice.call(this.files || []);
   this.value = '';
-  if (fs.length) subirVarios(fs);
+  if (fs.length) prepararSubida(fs.map(function(f){ return { file: f, ruta: [] }; }), [], carpActual || '', 0);
 };
 
-// Arrastrar y soltar sobre el panel.
+/* ── Arrastrar y soltar: archivos sueltos y carpetas enteras ───────────
+   Se puede soltar sobre el listado (va a la carpeta abierta) o sobre una
+   carpeta del panel izquierdo (va a esa). Una carpeta soltada se copia con
+   toda su estructura: sus subcarpetas se crean adentro del destino y cada
+   archivo va a la suya. Si en el destino ya hay una carpeta con el mismo
+   nombre, se usa esa (no se duplica): volver a soltar «Diciembre» suma lo
+   nuevo adentro de la «Diciembre» que ya estaba.
+
+   ⚠️ webkitGetAsEntry() hay que pedirlo DENTRO del evento drop: apenas el
+   evento termina, el navegador vacía dataTransfer y las entradas no se
+   pueden recuperar. Por eso _entradasDelDrop corre sincrónico y recorrer
+   las carpetas (que es asincrónico) viene después.
+   ─────────────────────────────────────────────────────────────────── */
+function _traeArchivos(e){
+  var t = e.dataTransfer && e.dataTransfer.types;
+  if (!t) return false;
+  for (var i = 0; i < t.length; i++) if (t[i] === 'Files') return true;
+  return false;
+}
+function _entradasDelDrop(dt){
+  var out = [];
+  var items = dt && dt.items;
+  if (items && items.length && typeof items[0].webkitGetAsEntry === 'function') {
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].kind !== 'file') continue;
+      var en = items[i].webkitGetAsEntry();
+      if (en) out.push(en);
+      else { var f = items[i].getAsFile(); if (f) out.push({ _archivo: f }); }
+    }
+    return out;
+  }
+  // Navegador sin soporte de carpetas: sólo los archivos sueltos.
+  return Array.prototype.slice.call((dt && dt.files) || []).map(function(f){ return { _archivo: f }; });
+}
+// Lee todo el contenido de una carpeta. readEntries devuelve de a tandas
+// (Chrome, de a 100): hay que llamarlo hasta que vuelva vacío.
+function _leerCarpeta(dir){
+  var lector = dir.createReader(), todos = [];
+  return new Promise(function(res, rej){
+    (function tanda(){
+      lector.readEntries(function(lote){
+        if (!lote.length) { res(todos); return; }
+        todos = todos.concat(Array.prototype.slice.call(lote));
+        tanda();
+      }, rej);
+    })();
+  });
+}
+// Archivos que el sistema operativo deja solos en las carpetas y que no son
+// documentos de nadie: no se suben ni se listan como salteados.
+function _esBasura(nombre){
+  return /^\./.test(nombre) || /^~\$/.test(nombre) ||
+         /^(thumbs\.db|desktop\.ini|\.ds_store)$/i.test(nombre);
+}
+// Recorre lo soltado. Devuelve { archivos: [{file, ruta}], carpetas: [ruta],
+// errores: [{nombre, motivo}], basura: n }. `ruta` es la lista de nombres de
+// carpeta desde el destino: [] = directo en el destino.
+function _recorrer(entradas){
+  var r = { archivos: [], carpetas: [], errores: [], basura: 0 };
+  function uno(en, ruta){
+    if (en._archivo) { r.archivos.push({ file: en._archivo, ruta: ruta }); return Promise.resolve(); }
+    if (_esBasura(en.name || '')) { r.basura++; return Promise.resolve(); }
+    var donde = ruta.concat([en.name]).join(' / ');
+    if (en.isFile) {
+      return new Promise(function(res){
+        en.file(function(f){ r.archivos.push({ file: f, ruta: ruta }); res(); },
+                function(){ r.errores.push({ nombre: donde, motivo: 'no se pudo leer' }); res(); });
+      });
+    }
+    if (en.isDirectory) {
+      var sub = ruta.concat([en.name]);
+      r.carpetas.push(sub);
+      return _leerCarpeta(en).then(function(hijos){
+        return hijos.reduce(function(p, h){ return p.then(function(){ return uno(h, sub); }); }, Promise.resolve());
+      }, function(){ r.errores.push({ nombre: donde, motivo: 'no se pudo leer la carpeta' }); });
+    }
+    return Promise.resolve();
+  }
+  return entradas.reduce(function(p, en){ return p.then(function(){ return uno(en, []); }); }, Promise.resolve())
+    .then(function(){ return r; });
+}
+
+var _subiendo = false;
+function _soltar(dt, destino){
+  if (!puedeEditar) { aviso('Tu rol no puede subir archivos.'); return; }
+  if (_subiendo) { aviso('Esperá a que termine la subida que está en curso.'); return; }
+  var entradas = _entradasDelDrop(dt);          // sincrónico, dentro del drop
+  if (!entradas.length) return;
+  aviso('Leyendo lo que soltaste…');
+  _recorrer(entradas).then(function(r){
+    prepararSubida(r.archivos, r.carpetas, destino, r.basura, r.errores);
+  });
+}
+
+function _nombreDestino(destino){
+  if (!destino) return 'Todo el proyecto';
+  return rutaDe(destino).map(function(c){ return c.nombre; }).join(' › ') || 'Todo el proyecto';
+}
+
 (function dnd(){
+  // Si el archivo se suelta fuera de las zonas, el navegador lo abriría en la
+  // pestaña y se perdería la pantalla. Esto lo evita en toda la página.
+  window.addEventListener('dragover', function(e){ if (_traeArchivos(e)) e.preventDefault(); });
+  window.addEventListener('drop', function(e){
+    if (!_traeArchivos(e) || e.defaultPrevented) return;
+    e.preventDefault();
+    aviso('Soltalo sobre el listado o sobre una carpeta de la izquierda.');
+  });
+
+  // ── Sobre el listado: va a la carpeta abierta ──
   var panel = document.getElementById('panel'), capa = null, cont = 0;
-  panel.addEventListener('dragover', function(e){ e.preventDefault(); });
+  function sacarCapa(){ cont = 0; if (capa) { capa.remove(); capa = null; } }
+  panel.addEventListener('dragover', function(e){
+    if (!_traeArchivos(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = puedeEditar ? 'copy' : 'none';
+  });
   panel.addEventListener('dragenter', function(e){
+    if (!_traeArchivos(e)) return;
     e.preventDefault();
     if (!puedeEditar) return;
     cont++;
     if (!capa) {
       capa = document.createElement('div');
-      capa.id = 'drop'; capa.textContent = 'Soltá los archivos acá';
+      capa.id = 'drop';
+      capa.textContent = 'Soltá archivos o carpetas en «' + _nombreDestino(carpActual) + '»';
+      // El panel tiene scroll: la capa se ubica sobre lo que se ve ahora.
+      capa.style.top = panel.scrollTop + 'px';
+      capa.style.bottom = 'auto';
+      capa.style.height = panel.clientHeight + 'px';
       panel.appendChild(capa);
     }
   });
   panel.addEventListener('dragleave', function(){
     // dragleave salta también al pasar por encima de los hijos: se cuenta
     // entrada/salida para no apagar el cartel mientras el archivo sigue arriba.
-    if (--cont <= 0 && capa) { capa.remove(); capa = null; cont = 0; }
+    if (--cont <= 0) sacarCapa();
   });
   panel.addEventListener('drop', function(e){
+    if (!_traeArchivos(e)) return;
     e.preventDefault();
-    cont = 0; if (capa) { capa.remove(); capa = null; }
-    if (!puedeEditar) { aviso('Tu rol no puede subir archivos.'); return; }
-    var fs = Array.prototype.slice.call((e.dataTransfer && e.dataTransfer.files) || []);
-    if (fs.length) subirVarios(fs);
+    sacarCapa();
+    _soltar(e.dataTransfer, carpActual || '');
   });
+
+  // ── Sobre una carpeta del panel izquierdo: va a esa carpeta ──
+  // Se escucha en el contenedor porque las filas se rearman con cada cambio
+  // de la base.
+  var arbol = document.getElementById('arbolLista'), marcada = null;
+  function marcar(fila){
+    if (marcada === fila) return;
+    if (marcada) marcada.classList.remove('dropin');
+    marcada = fila;
+    if (fila) fila.classList.add('dropin');
+  }
+  arbol.addEventListener('dragover', function(e){
+    if (!_traeArchivos(e) || !puedeEditar) return;
+    var fila = e.target.closest && e.target.closest('[data-carp]');
+    if (!fila) { marcar(null); return; }
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    marcar(fila);
+  });
+  arbol.addEventListener('dragleave', function(e){
+    if (!e.relatedTarget || !arbol.contains(e.relatedTarget)) marcar(null);
+  });
+  arbol.addEventListener('drop', function(e){
+    if (!_traeArchivos(e)) return;
+    var fila = e.target.closest && e.target.closest('[data-carp]');
+    marcar(null);
+    if (!fila) return;
+    e.preventDefault();
+    _soltar(e.dataTransfer, fila.dataset.carp || '');
+  });
+  document.addEventListener('dragend', function(){ marcar(null); sacarCapa(); });
 })();
+
+/* ── Armar la subida: qué entra, qué se saltea, qué carpetas se crean ── */
+// Carpeta hija de `padre` con ese nombre, si ya existe (sin distinguir
+// mayúsculas ni tildes).
+function _hijaLlamada(padre, nombre){
+  var n = norm(nombre);
+  for (var id in carpetas) {
+    var c = carpetas[id] || {};
+    if ((c.padre || '') === (padre || '') && norm(c.nombre) === n) return id;
+  }
+  return '';
+}
+// Documento que ya está en esa carpeta con el mismo nombre y peso: es el
+// mismo archivo. `tamOrig` cubre las fotos que se achicaron al subirlas.
+function _yaEsta(carpId, file){
+  for (var id in docs) {
+    var d = docs[id] || {};
+    if ((d.carpeta || '') !== (carpId || '')) continue;
+    if (d.nombre === file.name && (d.tam === file.size || d.tamOrig === file.size)) return true;
+  }
+  return false;
+}
+// Las carpetas de la ruta que ya existen en el destino (para saber dónde
+// buscar repetidos y para avisar que se suma adentro de una que estaba).
+function _carpetaExistente(destino, ruta){
+  var padre = destino || '';
+  for (var i = 0; i < ruta.length; i++) {
+    padre = _hijaLlamada(padre, ruta[i]);
+    if (!padre) return null;
+  }
+  return padre;
+}
+
+function prepararSubida(lista, rutasCarpetas, destino, basura, errores){
+  var subir = [], salteados = (errores || []).slice();
+  lista.forEach(function(x){
+    var f = x.file, donde = x.ruta.concat([f.name]).join(' / ');
+    if (_esBasura(f.name)) { basura++; return; }
+    if (!f.size && !f.type && x.ruta.length === 0 && !/\.[a-z0-9]{1,6}$/i.test(f.name)) {
+      // Así llega una carpeta en un navegador que no deja recorrerlas.
+      salteados.push({ nombre: donde, motivo: 'parece una carpeta y este navegador no deja subirlas arrastrando' });
+      return;
+    }
+    if (!f.size) { salteados.push({ nombre: donde, motivo: 'está vacío (0 bytes)' }); return; }
+    // Las fotos pueden pasar el tope y quedar abajo al achicarse: ésas se
+    // prueban igual. Un PDF o un Excel no se achica, así que ni se intenta.
+    if (f.size > MAX_BYTES && !/^image\//.test(f.type || '')) {
+      salteados.push({ nombre: donde, motivo: 'pesa ' + peso(f.size) + ' y el tope es ' + MAX_MB + ' MB' });
+      return;
+    }
+    var yaCarp = _carpetaExistente(destino, x.ruta);
+    if (yaCarp !== null && _yaEsta(yaCarp, f)) {
+      salteados.push({ nombre: donde, motivo: 'ya está en esa carpeta (mismo nombre y peso)' });
+      return;
+    }
+    subir.push(x);
+  });
+
+  // Carpetas de primer nivel soltadas que ya existían en el destino.
+  var fusion = [];
+  rutasCarpetas.forEach(function(r){
+    if (r.length === 1 && _hijaLlamada(destino || '', r[0]) && fusion.indexOf(r[0]) < 0) fusion.push(r[0]);
+  });
+  var nuevas = rutasCarpetas.filter(function(r){ return _carpetaExistente(destino, r) === null; }).length;
+  var total = subir.reduce(function(a, x){ return a + x.file.size; }, 0);
+
+  if (!subir.length && !nuevas) {
+    if (salteados.length) resumenSubida(0, 0, salteados, basura);
+    else aviso('No había nada para subir.');
+    return;
+  }
+  // Pocos archivos sueltos y nada raro: se sube directo, como siempre.
+  if (!rutasCarpetas.length && !salteados.length && subir.length <= 10) {
+    subirVarios(subir, [], destino, [], basura);
+    return;
+  }
+  var html = '<h3>Subir a «' + esc(_nombreDestino(destino)) + '»</h3>' +
+    '<div class="sub">' +
+      (subir.length === 1 ? '1 archivo' : subir.length + ' archivos') + ' · ' + peso(total) +
+      (nuevas ? ' · ' + (nuevas === 1 ? '1 carpeta nueva' : nuevas + ' carpetas nuevas') : '') +
+    '</div>';
+  if (fusion.length) {
+    html += '<p style="font-size:13px;color:var(--ink2)">' +
+      (fusion.length === 1 ? 'La carpeta «' + esc(fusion[0]) + '» ya existe acá: '
+                           : 'Las carpetas «' + fusion.map(esc).join('», «') + '» ya existen acá: ') +
+      'lo nuevo se suma adentro, sin duplicarla.</p>';
+  }
+  html += _listaSalteados(salteados, 'No se van a subir');
+  if (basura) html += '<p style="font-size:12px;color:var(--ink3)">Se ignoran ' + basura +
+                      ' archivo(s) ocultos o del sistema (Thumbs.db, .DS_Store y similares).</p>';
+  html += '<div class="pie"><button class="btn" id="sCancelar">Cancelar</button>' +
+          '<button class="btn pri" id="sSubir">' + (subir.length ? 'Subir' : 'Crear las carpetas') + '</button></div>';
+  modal(html);
+  document.getElementById('sCancelar').onclick = cerrarModal;
+  document.getElementById('sSubir').onclick = function(){
+    cerrarModal();
+    subirVarios(subir, rutasCarpetas, destino, salteados, basura);
+  };
+}
+
+function _listaSalteados(salteados, titulo){
+  if (!salteados.length) return '';
+  return '<div style="margin:12px 0 4px;font-size:13px;font-weight:600;color:#FCA5A5">' +
+      esc(titulo) + ' (' + salteados.length + '):</div>' +
+    '<div style="max-height:220px;overflow:auto;font-size:12.5px;color:var(--ink2);' +
+      'border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--bg2)">' +
+      salteados.map(function(s){
+        return '<div style="padding:2px 0"><b style="font-weight:600">' + esc(s.nombre) + '</b> — ' + esc(s.motivo) + '</div>';
+      }).join('') +
+    '</div>';
+}
+
+// Crea las carpetas que falten (en orden: madres antes que hijas) y devuelve
+// un mapa 'A/B' → id. Reusa las que ya existen con el mismo nombre.
+function _asegurarCarpetas(rutas, destino){
+  var mapa = {}, creadas = 0;
+  var orden = rutas.slice().sort(function(a, b){ return a.length - b.length; });
+  return orden.reduce(function(p, ruta){
+    return p.then(function(){
+      var clave = ruta.join('/');
+      if (mapa[clave] !== undefined) return;
+      var padre = ruta.length > 1 ? mapa[ruta.slice(0, -1).join('/')] : (destino || '');
+      var ya = _hijaLlamada(padre, ruta[ruta.length - 1]);
+      if (ya) { mapa[clave] = ya; return; }
+      var ref = db.ref(basePath() + '/carpetas').push();
+      var dato = { nombre: ruta[ruta.length - 1], padre: padre || '', creado: Date.now(), por: uid, porMail: mail };
+      return ref.set(dato).then(function(){
+        // Se anota ya en el índice local: el listener de la base puede tardar
+        // y la próxima carpeta hija tiene que encontrar a su madre.
+        carpetas[ref.key] = dato;
+        mapa[clave] = ref.key; creadas++;
+      });
+    });
+  }, Promise.resolve()).then(function(){ return { mapa: mapa, creadas: creadas }; });
+}
+
+function subirVarios(lista, rutasCarpetas, destino, salteados, basura){
+  // Las rutas de los archivos también tienen que existir como carpetas.
+  var rutas = (rutasCarpetas || []).slice();
+  lista.forEach(function(x){
+    for (var k = 1; k <= x.ruta.length; k++) rutas.push(x.ruta.slice(0, k));
+  });
+  _subiendo = true;
+  mostrarProgreso(rutas.length ? 'Creando carpetas…' : 'Preparando…', 0, '');
+  _asegurarCarpetas(rutas, destino).then(function(c){
+    var i = 0, ok = 0, fallo = (salteados || []).slice();
+    function siguiente(){
+      if (i >= lista.length) {
+        _subiendo = false;
+        cerrarProgreso();
+        if (fallo.length) resumenSubida(ok, c.creadas, fallo, basura);
+        else aviso((ok === 1 ? 'Documento subido' : ok + ' documentos subidos') +
+                   (c.creadas ? ' · ' + c.creadas + ' carpeta(s) nueva(s)' : '') + '.');
+        return;
+      }
+      var x = lista[i++], f = x.file;
+      var carp = x.ruta.length ? c.mapa[x.ruta.join('/')] : (destino || '');
+      var donde = x.ruta.concat([f.name]).join(' / ');
+      mostrarProgreso('Subiendo ' + i + ' de ' + lista.length, 0, donde);
+      subirUno(f, function(pct){
+        mostrarProgreso('Subiendo ' + i + ' de ' + lista.length, pct, donde + ' · ' + peso(f.size));
+      }, carp).then(function(){ ok++; siguiente(); })
+        .catch(function(err){ fallo.push({ nombre: donde, motivo: _txtError(err) }); siguiente(); });
+    }
+    siguiente();
+  }).catch(function(e){
+    _subiendo = false;
+    cerrarProgreso();
+    modal('<h3>No se pudieron crear las carpetas</h3>' +
+          '<p style="font-size:13px;color:var(--ink2)">' + esc(_txtError(e)) + '</p>' +
+          '<p style="font-size:12.5px;color:var(--ink3)">No se subió ningún archivo.</p>' +
+          '<div class="pie"><button class="btn pri" id="sOk">Entendido</button></div>');
+    document.getElementById('sOk').onclick = cerrarModal;
+  });
+}
+
+// Resumen en pantalla al terminar, cuando algo quedó afuera.
+function resumenSubida(ok, creadas, fallo, basura){
+  var permiso = fallo.some(function(x){ return /permiso denegado/i.test(x.motivo); });
+  modal('<h3>' + (ok ? (ok === 1 ? 'Se subió 1 documento' : 'Se subieron ' + ok + ' documentos')
+                     : 'No se subió ningún documento') + '</h3>' +
+    (creadas ? '<div class="sub">' + creadas + ' carpeta(s) nueva(s)</div>' : '') +
+    _listaSalteados(fallo, 'No se subieron') +
+    (permiso ? '<p style="font-size:12.5px;color:var(--ink2)">⚠️ Es un problema de permisos, no de los archivos. ' +
+               'Abrí 🔧 Diagnóstico (arriba a la derecha) para ver exactamente qué falta.</p>' : '') +
+    (basura ? '<p style="font-size:12px;color:var(--ink3)">Se ignoraron ' + basura +
+              ' archivo(s) ocultos o del sistema.</p>' : '') +
+    '<div class="pie"><button class="btn pri" id="sOk">Entendido</button></div>');
+  document.getElementById('sOk').onclick = cerrarModal;
+}
 
 function mostrarProgreso(txt, pct, detalle){
   var el = document.getElementById('subiendo');
@@ -737,32 +1077,6 @@ function mostrarProgreso(txt, pct, detalle){
 function cerrarProgreso(){
   var el = document.getElementById('subiendo');
   if (el) el.remove();
-}
-
-function subirVarios(archivos){
-  var i = 0, ok = 0, fallo = [];
-  function siguiente(){
-    if (i >= archivos.length) {
-      cerrarProgreso();
-      if (fallo.length) {
-        alert('Subidos: ' + ok + '\n\nNo se pudieron subir:\n\n' + fallo.join('\n') +
-              (fallo.some(function(x){ return /permiso denegado/i.test(x); })
-                ? '\n\n⚠️ Es un problema de permisos, no de los archivos. ' +
-                  'Abrí 🔧 Diagnóstico (arriba a la derecha) para ver exactamente qué falta.'
-                : ''));
-      } else {
-        aviso(ok === 1 ? 'Documento subido.' : ok + ' documentos subidos.');
-      }
-      return;
-    }
-    var f = archivos[i++];
-    mostrarProgreso('Subiendo ' + i + ' de ' + archivos.length, 0, f.name);
-    subirUno(f, function(pct){
-      mostrarProgreso('Subiendo ' + i + ' de ' + archivos.length, pct, f.name + ' · ' + peso(f.size));
-    }).then(function(){ ok++; siguiente(); })
-      .catch(function(err){ fallo.push('· ' + f.name + ' — ' + _txtError(err)); siguiente(); });
-  }
-  siguiente();
 }
 
 function _leerBase64(file){
@@ -801,7 +1115,9 @@ function _achicarImagen(file){
   });
 }
 
-function subirUno(file, onProgreso){
+// `carpetaId` es el destino, fijado al soltar: si la persona cambia de
+// carpeta mientras sube, los archivos siguen yendo adonde los soltó.
+function subirUno(file, onProgreso, carpetaId){
   return _achicarImagen(file).then(function(f){
     if (f.size > MAX_BYTES) {
       throw new Error('pesa ' + peso(f.size) + ' y el tope es ' + MAX_MB + ' MB');
@@ -815,12 +1131,13 @@ function subirUno(file, onProgreso){
       return _subirPartes(id, 1, b64, onProgreso).then(function(partes){
         return db.ref(basePath() + '/docs/' + id).set({
           nombre: f.name,
-          carpeta: carpActual || '',
+          carpeta: carpetaId != null ? carpetaId : (carpActual || ''),
           etiqueta: '',
           nota: '',
           mime: f.type || '',
           ext: extDe(f.name),
           tam: f.size,
+          tamOrig: file.size,
           partes: partes,
           ver: 1,
           creado: Date.now(), por: uid, porMail: mail
