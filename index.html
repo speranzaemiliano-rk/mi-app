@@ -3728,7 +3728,7 @@
             </div>
             <div id="atajosModulos"></div>
             <button class="btn-logout" onclick="cerrarSesion()">Cerrar sesión</button>
-            <div id="appVersion" style="margin-top:8px;font-size:11px;color:var(--text-3);text-align:center;letter-spacing:.3px;">v601</div>
+            <div id="appVersion" style="margin-top:8px;font-size:11px;color:var(--text-3);text-align:center;letter-spacing:.3px;">v602</div>
         </div>
     </nav>
 
@@ -4576,6 +4576,7 @@
                         <button class="btn btn-primary btn-sm" id="btnAgregarFact" onclick="agregarFactura()">＋ Cargar Factura</button>
                         <button class="btn btn-outline btn-sm" onclick="abrirLeerFacturaPDF()" title="Subir PDF y extraer datos automáticamente">📎 Leer PDF con IA</button>
                         <button class="btn btn-outline btn-sm" onclick="abrirImportarGmail()" title="Importar facturas recibidas por Gmail">📥 Gmail</button>
+                        <button class="btn btn-outline btn-sm" id="btnMoverFact" onclick="abrirMoverFacturas()" title="Pasar facturas cargadas en el proyecto equivocado a otro proyecto (con sus pagos, retenciones y archivos)">🔀 Mover a otro proyecto</button>
                         </div>
                     </div>
                     <div class="search-row">
@@ -17825,7 +17826,7 @@
     // APP_VER es literal: dice qué index.html tenés cargado AHORA (no lo que hay en el servidor).
     // Al arrancar se compara contra el CACHE de sw.js pedido sin caché; si el servidor tiene una
     // versión más nueva, el pie del menú lo avisa en rojo. Bumpear junto con sw.js.
-    var APP_VER = 'v601';
+    var APP_VER = 'v602';
     function _verChequear() {
         var el = document.getElementById('appVersion');
         if (!el) return;
@@ -25067,6 +25068,8 @@
         const show = puedeEditar ? '' : 'none';
         const btn = document.getElementById('btnAgregarFact');
         if (btn) btn.style.display = show;
+        const btnMv = document.getElementById('btnMoverFact');
+        if (btnMv) btnMv.style.display = show;
     }
 
     // ===================== BANCO: CUENTAS =====================
@@ -32304,6 +32307,351 @@
             if (st) st.textContent = '❌ No se pudo mover: ' + (e.message || e);
         }
     }
+    // ══════════════════════════════════════════════════════════
+    // MOVER FACTURAS A OTRO PROYECTO (v602)
+    // Para la factura que se cargó en el proyecto equivocado («la pasaron en KASA2 y es de KASA1»). Hasta ahora no había
+    // forma: «Compartir» hace una COPIA y el ✏️ del pago no sabe de proyectos, así que la única salida era borrarla y cargarla
+    // de nuevo —con otra Orden de Pago y retenciones rehechas—. Acá se MUEVE el nodo entero en un único update multi-path
+    // (como `confirmarMoverAlquileres`): escribe en destino y borra del origen atómicamente. Viaja con la factura:
+    //  · sus pagos (`pagosHistorial`) con retenciones, N° de OP y `grupoPagoId` tal cual: la Caja, el extracto, la cuenta
+    //    corriente y Reportes se DERIVAN de las facturas, así que pasan solos al otro proyecto;
+    //  · sus archivos de `<base>/documentos` (el PDF `docId` y, de cada pago, comprobante / DDJJ / acuse): se copian al destino
+    //    y se borran del origen sólo si nada que se queda los usa (un pago de varias facturas comparte UN comprobante). Si los
+    //    comprobantes X todavía no llegaron (`_docsCargados`) no se sabe y no se borra nada: un huérfano ocupa lugar, uno de
+    //    menos no se recupera (misma regla que `_borrarArchivosDePago`);
+    //  · la cuenta bancaria de cada pago: `cuentaId` es de ESTE proyecto (`<base>/banco`), allá no existe. Se elige la cuenta
+    //    destino por cada cuenta usada, sugiriendo la del mismo CBU / alias / banco y moneda.
+    // Lo que NO viaja: el vínculo con un presupuesto (`presupuestoIdx` es posicional y de acá) —se saca, igual que al compartir—
+    // y su pago-espejo se quita del presupuesto de origen en el mismo update, para que el avance no quede inflado.
+    var _mvFactSel = {};            // ids tildados (sobreviven al filtro de búsqueda)
+    var _mvFactCuentasDest = null;  // cuentas bancarias del proyecto destino; null = todavía no llegaron
+    var _mvFactSeq = 0;             // descarta la lectura de un destino que ya no es el elegido
+    var _mvFactMoviendo = false;
+
+    function abrirMoverFacturas() {
+        if (typeof puedeEditar !== 'undefined' && !puedeEditar) { alert('No tenés permisos para mover facturas.'); return; }
+        if (!(facturas || []).some(Boolean)) { alert('Este proyecto no tiene facturas para mover.'); return; }
+        _mvFactSel = {};
+        _mvFactMoviendo = false;
+        var bq = document.getElementById('mvFactBuscar'); if (bq) bq.value = '';
+        var st = document.getElementById('mvFactEstado'); if (st) st.textContent = '';
+        var btn = document.getElementById('mvFactBtn'); if (btn) btn.disabled = false;
+        var selEmp = document.getElementById('mvFactEmpresa');
+        if (selEmp) {
+            selEmp.innerHTML = '';
+            (empresas || []).forEach(function(e) { var o = document.createElement('option'); o.value = e.id; o.textContent = e.nombre || e.id; selEmp.appendChild(o); });
+            selEmp.value = (empresaActual && empresaActual.id) || '';
+        }
+        _mvFactPoblarProyectos();
+        _mvFactPintarLista();
+        document.getElementById('modalMoverFact').classList.add('active');
+        _mvFactDestinoCambio();
+    }
+    function cerrarMoverFacturas() {
+        if (_mvFactMoviendo) return;   // a mitad del guardado: que termine y avise
+        document.getElementById('modalMoverFact').classList.remove('active');
+        _mvFactSeq++;
+    }
+    function _mvFactPoblarProyectos() {
+        var selEmp = document.getElementById('mvFactEmpresa'), selProy = document.getElementById('mvFactProyecto');
+        if (!selEmp || !selProy) return;
+        var emp = (empresas || []).find(function(e) { return e.id === selEmp.value; });
+        var mismaEmp = !!(empresaActual && emp && emp.id === empresaActual.id);
+        selProy.innerHTML = '';
+        (emp && emp.proyectos || []).forEach(function(p) {
+            var o = document.createElement('option'); o.value = p.id;
+            var esActual = mismaEmp && proyectoActual && p.id === proyectoActual.id;
+            o.textContent = (p.nombre || p.id) + (esActual ? ' (es este)' : '');
+            if (esActual) o.disabled = true;
+            selProy.appendChild(o);
+        });
+        // Arranca en el primer proyecto que no es éste (el actual queda a la vista pero no se puede elegir).
+        var primero = Array.prototype.find.call(selProy.options, function(o) { return !o.disabled; });
+        selProy.value = primero ? primero.value : '';
+    }
+    function _mvFactDestino() {
+        var empId = (document.getElementById('mvFactEmpresa') || {}).value || '';
+        var proyId = (document.getElementById('mvFactProyecto') || {}).value || '';
+        var emp = (empresas || []).find(function(e) { return e.id === empId; });
+        var proy = emp && (emp.proyectos || []).find(function(p) { return p.id === proyId; });
+        return { empId: empId, proyId: proyId, emp: emp, proy: proy };
+    }
+    function _mvFactTildadas() {
+        return (facturas || []).filter(function(f) { return f && f.id && _mvFactSel[f.id]; });
+    }
+    function _mvFactPintarLista() {
+        var cont = document.getElementById('mvFactLista');
+        if (!cont) return;
+        var ter = _txtTerminos(((document.getElementById('mvFactBuscar') || {}).value) || '');
+        var lista = (facturas || []).filter(function(f) { return f && f.id; }).slice().sort(function(a, b) {
+            return String(b.fecha || '').localeCompare(String(a.fecha || ''));
+        });
+        var visibles = lista.filter(function(f) {
+            return _txtCoincideTodo(ter, [f.proveedor, f.numero, f.descripcion, f.fecha, f.fecha ? formatearFecha(f.fecha) : '']);
+        });
+        if (!visibles.length) {
+            cont.innerHTML = '<div style="font-size:12px;color:var(--text-3);padding:6px 2px;">' + (lista.length ? 'Ninguna factura coincide con la búsqueda.' : 'No hay facturas.') + '</div>';
+        } else {
+            cont.innerHTML = visibles.map(function(f) {
+                var pagos = (f.pagosHistorial || []).filter(Boolean);
+                var nPag = pagos.length;
+                return '<label style="display:flex;align-items:flex-start;gap:8px;padding:5px 4px;font-size:13px;border-bottom:1px solid var(--border-soft,#eee);cursor:pointer;">'
+                    + '<input type="checkbox" class="mvFactChk" data-id="' + escHtml(f.id) + '"' + (_mvFactSel[f.id] ? ' checked' : '') + ' onchange="_mvFactTildar(this)" style="margin-top:3px;">'
+                    + '<span style="flex:1;min-width:0;"><strong>' + escHtml(f.proveedor || '—') + '</strong>'
+                    + (f.numero ? ' · N° ' + escHtml(f.numero) : '')
+                    + '<br><span style="font-size:11px;color:var(--text-3);">' + (f.fecha ? escHtml(formatearFecha(f.fecha)) : 'sin fecha')
+                    + (nPag ? ' · ' + nPag + ' pago' + (nPag > 1 ? 's' : '') + ' (' + escHtml(_cbFmt(f.moneda === 'USD' ? 'USD' : 'ARS', f.pagado || 0)) + ')' : ' · sin pagos')
+                    + '</span></span>'
+                    + '<span style="color:var(--text-2);font-size:12px;white-space:nowrap;">' + escHtml(_cbFmt(f.moneda === 'USD' ? 'USD' : 'ARS', f.importe || 0)) + '</span>'
+                    + '</label>';
+            }).join('');
+        }
+        _mvFactContar();
+    }
+    function _mvFactTildar(chk) {
+        var id = chk.getAttribute('data-id');
+        if (chk.checked) _mvFactSel[id] = true; else delete _mvFactSel[id];
+        _mvFactContar();
+    }
+    function _mvFactMarcarVisibles(v) {
+        Array.prototype.forEach.call(document.querySelectorAll('#mvFactLista .mvFactChk'), function(chk) {
+            chk.checked = !!v;
+            var id = chk.getAttribute('data-id');
+            if (v) _mvFactSel[id] = true; else delete _mvFactSel[id];
+        });
+        if (!v) _mvFactSel = {};   // «Ninguna» destilda también las que el filtro esconde
+        _mvFactContar();
+    }
+    function _mvFactContar() {
+        var tild = _mvFactTildadas();
+        var el = document.getElementById('mvFactCant');
+        if (el) {
+            if (!tild.length) el.textContent = 'Ninguna tildada.';
+            else {
+                var ars = 0, usd = 0;
+                tild.forEach(function(f) { if (f.moneda === 'USD') usd += (f.importe || 0); else ars += (f.importe || 0); });
+                el.textContent = tild.length + ' tildada' + (tild.length > 1 ? 's' : '') + ' · ' + [ars ? _cbFmt('ARS', ars) : '', usd ? _cbFmt('USD', usd) : ''].filter(Boolean).join(' + ');
+            }
+        }
+        _mvFactPintarCuentas();
+        _mvFactPintarAvisos();
+    }
+
+    // Cuentas bancarias del destino: se leen al elegirlo (son de cada proyecto).
+    function _mvFactDestinoCambio() {
+        var d = _mvFactDestino();
+        var seq = ++_mvFactSeq;
+        _mvFactCuentasDest = null;
+        _mvFactPintarCuentas();
+        _mvFactPintarAvisos();
+        if (!d.empId || !d.proyId) return;
+        db.ref('empresas/' + d.empId + '/proyectos/' + d.proyId + '/banco').once('value').then(function(snap) {
+            if (seq !== _mvFactSeq) return;
+            var v = snap.val() || {};
+            var arr = Array.isArray(v) ? v.filter(Boolean) : Object.keys(v).map(function(k) { var c = v[k]; if (c && typeof c === 'object' && !c.id) c.id = k; return c; }).filter(Boolean);
+            _mvFactCuentasDest = arr;
+            _mvFactPintarCuentas();
+        }, function(e) {
+            if (seq !== _mvFactSeq) return;
+            _mvFactCuentasDest = [];
+            var st = document.getElementById('mvFactEstado');
+            if (st) st.textContent = '⚠️ No se pudieron leer las cuentas bancarias del destino: los pagos por banco quedarían sin cuenta. (' + (e && e.message || e) + ')';
+            _mvFactPintarCuentas();
+        });
+    }
+    function _mvFactCuentaRot(c) {
+        if (!c) return '';
+        return (c.banco || 'Cuenta') + (c.alias ? ' · ' + c.alias : '') + (c.moneda === 'USD' ? ' (USD)' : '');
+    }
+    function _mvFactSoloDig(s) { return String(s || '').replace(/\D/g, ''); }
+    // La cuenta del destino que es «la misma»: mismo CBU; si no, mismo alias; si no, mismo banco y moneda (y sólo si hay una).
+    function _mvFactCuentaSugerida(orig, dest) {
+        if (!orig || !dest || !dest.length) return '';
+        var cbu = _mvFactSoloDig(orig.cbu), al = _txtNorm(orig.alias || ''), bco = _txtNorm(orig.banco || ''), mon = orig.moneda === 'USD' ? 'USD' : 'ARS';
+        var m = cbu && dest.find(function(c) { return _mvFactSoloDig(c.cbu) === cbu; });
+        if (!m && al) m = dest.find(function(c) { return _txtNorm(c.alias || '') === al; });
+        if (!m && bco) {
+            var mismas = dest.filter(function(c) { return _txtNorm(c.banco || '') === bco && (c.moneda === 'USD' ? 'USD' : 'ARS') === mon; });
+            if (mismas.length === 1) m = mismas[0];
+        }
+        return m ? (m.id || m.banco || '') : '';
+    }
+    // Cuentas de ESTE proyecto que usan los pagos por banco de las facturas tildadas.
+    function _mvFactCuentasOrigen() {
+        var ids = [];
+        _mvFactTildadas().forEach(function(f) {
+            (f.pagosHistorial || []).forEach(function(p) {
+                if (p && p.modalidad === 'A' && p.cuentaId && ids.indexOf(p.cuentaId) < 0) ids.push(p.cuentaId);
+            });
+        });
+        return ids;
+    }
+    function _mvFactPintarCuentas() {
+        var cont = document.getElementById('mvFactCuentas');
+        if (!cont) return;
+        var ids = _mvFactCuentasOrigen();
+        if (!ids.length) { cont.innerHTML = ''; return; }
+        if (_mvFactCuentasDest === null) { cont.innerHTML = '<div style="font-size:12px;color:var(--text-3);margin:4px 0 10px;">⏳ Leyendo las cuentas bancarias del destino…</div>'; return; }
+        // Lo que ya se había elegido en un selector se conserva al repintar (tildar otra factura no lo pisa).
+        var previo = {};
+        Array.prototype.forEach.call(cont.querySelectorAll('select[data-orig]'), function(s) { previo[s.getAttribute('data-orig')] = s.value; });
+        var dest = _mvFactCuentasDest;
+        var html = '<div class="form-group" style="margin-bottom:10px;"><label>Cuenta bancaria de los pagos en el destino</label>'
+            + '<div style="font-size:11px;color:var(--text-3);margin-bottom:6px;">Cada proyecto tiene sus cuentas: elegí de qué cuenta del destino salió la plata.</div>';
+        ids.forEach(function(id) {
+            var orig = (cuentasBancarias || []).find(function(c) { return (c.id || c.banco) === id; });
+            var sug = Object.prototype.hasOwnProperty.call(previo, id) ? previo[id] : _mvFactCuentaSugerida(orig, dest);
+            html += '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;">'
+                + '<span style="flex:1;min-width:160px;font-size:12px;">' + escHtml(orig ? _mvFactCuentaRot(orig) : id) + ' →</span>'
+                + '<select data-orig="' + escHtml(id) + '" style="flex:1;min-width:200px;">'
+                + '<option value="">— sin cuenta —</option>'
+                + dest.map(function(c) { var v = c.id || c.banco || ''; return '<option value="' + escHtml(v) + '"' + (v === sug ? ' selected' : '') + '>' + escHtml(_mvFactCuentaRot(c)) + '</option>'; }).join('')
+                + '</select></div>';
+        });
+        if (!dest.length) html += '<div style="font-size:12px;color:var(--danger);">El proyecto destino no tiene cuentas bancarias cargadas: los pagos quedarían sin cuenta (podés cargarla allá y elegirla después con el ✏️ del pago).</div>';
+        cont.innerHTML = html + '</div>';
+    }
+    // ¿Algo que se QUEDA en este proyecto sigue usando el archivo `id`? (facturas no movidas, comprobantes X, presupuestos)
+    function _mvFactArchivoQueda(id, idsMov) {
+        if (typeof _docsCargados !== 'undefined' && !_docsCargados) return true;   // sin los comprobantes X a la vista no se sabe
+        var usa = function(it) {
+            return !!it && (it.docId === id || it.adjuntoId === id || (it.pagosHistorial || []).some(function(p) { return _archivosDePago(p).indexOf(id) >= 0; }));
+        };
+        return (facturas || []).some(function(f) { return f && !idsMov[f.id] && usa(f); })
+            || (documentos || []).some(usa) || (datos || []).some(usa);
+    }
+    // Pagos de varias facturas juntas (misma OP) que quedarían partidos entre dos proyectos.
+    function _mvFactGruposPartidos(tild) {
+        var idsMov = {}; tild.forEach(function(f) { idsMov[f.id] = true; });
+        var grupos = {};
+        tild.forEach(function(f) { (f.pagosHistorial || []).forEach(function(p) { if (p && p.grupoPagoId) grupos[p.grupoPagoId] = true; }); });
+        var quedan = [];
+        (facturas || []).forEach(function(f) {
+            if (!f || idsMov[f.id]) return;
+            if ((f.pagosHistorial || []).some(function(p) { return p && grupos[p.grupoPagoId]; })) quedan.push(f);
+        });
+        return quedan;
+    }
+    function _mvFactConPresupuesto(tild) {
+        var idsMov = {}; tild.forEach(function(f) { idsMov[f.id] = true; });
+        return tild.filter(function(f) {
+            if (f.presupuestoIdx != null && f.presupuestoIdx !== '' && _vinculoLocal(f)) return true;
+            return (datos || []).some(function(d) { return d && (d.pagosHistorial || []).some(function(p) { return p && p.origenFacturaId === f.id; }); });
+        });
+    }
+    function _mvFactPintarAvisos() {
+        var cont = document.getElementById('mvFactAvisos');
+        if (!cont) return;
+        var tild = _mvFactTildadas();
+        var d = _mvFactDestino();
+        var av = [];
+        var quedan = _mvFactGruposPartidos(tild);
+        if (quedan.length) av.push('⚠️ Se pagaron en la misma Orden de Pago que ' + quedan.map(function(f) { return '<strong>' + escHtml(f.proveedor || '—') + (f.numero ? ' N° ' + escHtml(f.numero) : '') + '</strong>'; }).join(', ')
+            + ', que no está tildada. Conviene moverlas juntas: si no, esa OP queda repartida entre dos proyectos.');
+        var conPres = _mvFactConPresupuesto(tild);
+        if (conPres.length) av.push('📋 ' + (conPres.length === 1 ? 'Una está aplicada' : conPres.length + ' están aplicadas') + ' a un presupuesto de este proyecto: se desvincula' + (conPres.length === 1 ? '' : 'n') + ' y su pago sale del avance de ese presupuesto. Allá la' + (conPres.length === 1 ? '' : 's') + ' podés aplicar al presupuesto que corresponda.');
+        var conRet = tild.some(function(f) { return (f.pagosHistorial || []).some(function(p) { return p && ((p.totalRet || 0) > 0 || (p.retenciones || []).length); }); });
+        if (conRet && d.empId && empresaActual && d.empId !== empresaActual.id) av.push('🏛️ El destino es <strong>otra empresa</strong>: las retenciones y la Orden de Pago van a salir a nombre de ' + escHtml((d.emp && d.emp.nombre) || 'esa empresa') + ' y pasan a sus Reportes. Revisá que sea lo correcto.');
+        cont.innerHTML = av.map(function(t) { return '<div style="background:var(--bg-soft,rgba(0,0,0,.03));border-radius:8px;padding:8px 10px;margin-top:6px;">' + t + '</div>'; }).join('');
+    }
+
+    async function confirmarMoverFacturas() {
+        if (typeof puedeEditar !== 'undefined' && !puedeEditar) { alert('No tenés permisos.'); return; }
+        if (_mvFactMoviendo) return;
+        var st = document.getElementById('mvFactEstado');
+        var tild = _mvFactTildadas();
+        var d = _mvFactDestino();
+        if (!tild.length) { if (st) st.textContent = '⚠️ No tildaste ninguna factura.'; return; }
+        if (!d.empId || !d.proyId || !d.emp || !d.proy) { if (st) st.textContent = '⚠️ Elegí empresa y proyecto destino.'; return; }
+        if (empresaActual && proyectoActual && d.empId === empresaActual.id && d.proyId === proyectoActual.id) { if (st) st.textContent = '⚠️ El destino es este mismo proyecto. Elegí otro.'; return; }
+        var ctasOrig = _mvFactCuentasOrigen();
+        if (ctasOrig.length && _mvFactCuentasDest === null) { if (st) st.textContent = '⏳ Todavía estoy leyendo las cuentas bancarias del destino. Probá de nuevo en un momento.'; return; }
+        var mapaCta = {};
+        Array.prototype.forEach.call(document.querySelectorAll('#mvFactCuentas select[data-orig]'), function(s) { mapaCta[s.getAttribute('data-orig')] = s.value; });
+        var sinCta = ctasOrig.filter(function(id) { return !mapaCta[id]; }).length;
+
+        var detalle = tild.slice(0, 12).map(function(f) {
+            return '  · ' + (f.fecha ? formatearFecha(f.fecha) + ' ' : '') + (f.proveedor || '—') + (f.numero ? ' N° ' + f.numero : '') + ' — ' + _cbFmt(f.moneda === 'USD' ? 'USD' : 'ARS', f.importe || 0);
+        }).join('\n') + (tild.length > 12 ? '\n  · … y ' + (tild.length - 12) + ' más' : '');
+        var quedan = _mvFactGruposPartidos(tild);
+        if (!confirm('¿Mover ' + tild.length + ' factura' + (tild.length > 1 ? 's' : '') + ' (con sus pagos, retenciones y archivos) a\n\n'
+            + d.emp.nombre + ' · ' + d.proy.nombre + '?\n\n' + detalle
+            + '\n\nSe quitan de ' + ((empresaActual && empresaActual.nombre) || '') + ' · ' + ((proyectoActual && proyectoActual.nombre) || 'este proyecto') + ' y aparecen allá.'
+            + (quedan.length ? '\n\n⚠️ Queda acá ' + quedan.length + ' factura de la misma Orden de Pago: esa OP quedará repartida entre dos proyectos.' : '')
+            + (sinCta ? '\n\n⚠️ ' + sinCta + ' cuenta bancaria sin equivalente elegida: esos pagos quedan sin cuenta en el destino.' : ''))) return;
+
+        _mvFactMoviendo = true;
+        var btn = document.getElementById('mvFactBtn'); if (btn) btn.disabled = true;
+        if (st) st.textContent = '⏳ Moviendo…';
+        try {
+            var baseOrig = getBasePath();
+            var baseDest = 'empresas/' + d.empId + '/proyectos/' + d.proyId;
+            var idsMov = {}; tild.forEach(function(f) { idsMov[f.id] = true; });
+            var updates = {};
+            // 1) Archivos (PDF de la factura y los de cada pago)
+            var arch = [];
+            tild.forEach(function(f) {
+                if (f.docId && typeof f.docId === 'string' && arch.indexOf(f.docId) < 0) arch.push(f.docId);
+                (f.pagosHistorial || []).forEach(function(p) { _archivosDePago(p).forEach(function(id) { if (arch.indexOf(id) < 0) arch.push(id); }); });
+            });
+            var nArch = 0;
+            for (var i = 0; i < arch.length; i++) {
+                var aid = arch[i];
+                if ((documentos || []).some(function(x) { return x && x.id === aid; })) continue;   // es un comprobante X (un registro), no un archivo
+                var sA = await db.ref(baseOrig + '/documentos/' + aid).once('value');
+                var vA = sA.val();
+                if (vA == null) continue;
+                updates[baseDest + '/documentos/' + aid] = vA;
+                if (!_mvFactArchivoQueda(aid, idsMov)) updates[baseOrig + '/documentos/' + aid] = null;
+                nArch++;
+            }
+            // 2) Las facturas (con el mismo id, salvo que allá ya exista uno igual)
+            var hoy = new Date();
+            var hoyISO = hoy.getFullYear() + '-' + ('0' + (hoy.getMonth() + 1)).slice(-2) + '-' + ('0' + hoy.getDate()).slice(-2);
+            var por = (typeof auth !== 'undefined' && auth && auth.currentUser && auth.currentUser.email) || '';
+            for (var j = 0; j < tild.length; j++) {
+                var f = tild[j];
+                var idDest = f.id;
+                var sF = await db.ref(baseDest + '/facturas/' + idDest).once('value');
+                if (sF.val() != null) idDest = _colUidItem();
+                var copia = JSON.parse(JSON.stringify(f));   // sin undefined (Firebase los rechaza) y sin tocar la que se ve en pantalla
+                copia.id = idDest;
+                delete copia.presupuestoIdx; delete copia.presupuestoPorcentaje; delete copia.presupuestoComentario; delete copia.presupuestoLocal;
+                (copia.pagosHistorial || []).forEach(function(p) {
+                    if (p && p.cuentaId && Object.prototype.hasOwnProperty.call(mapaCta, p.cuentaId)) p.cuentaId = mapaCta[p.cuentaId] || '';
+                });
+                copia.movidoDe = {
+                    empresaId: (empresaActual && empresaActual.id) || '', empresaNombre: (empresaActual && empresaActual.nombre) || '',
+                    proyectoId: (proyectoActual && proyectoActual.id) || '', proyectoNombre: (proyectoActual && proyectoActual.nombre) || '',
+                    fecha: hoyISO, por: por
+                };
+                updates[baseDest + '/facturas/' + idDest] = copia;
+                updates[baseOrig + '/facturas/' + f.id] = null;
+            }
+            // 3) Pagos-espejo en los presupuestos de acá
+            (datos || []).forEach(function(pr) {
+                if (!pr || !pr.id) return;
+                var hist = pr.pagosHistorial || [];
+                if (!hist.some(function(p) { return p && idsMov[p.origenFacturaId]; })) return;
+                var nuevo = hist.filter(function(p) { return !(p && idsMov[p.origenFacturaId]); });
+                var r = 'datos/' + pr.id + '/';
+                updates[baseOrig + '/' + r + 'pagosHistorial'] = JSON.parse(JSON.stringify(nuevo));
+                updates[baseOrig + '/' + r + 'pagado'] = nuevo.reduce(function(s, x) { return s + (((x.capital || 0) + (x.mayores || 0) + (x.canjeCapital || 0)) || (x.montoPagado || 0)); }, 0);
+                updates[baseOrig + '/' + r + 'pagadoPresupuesto'] = nuevo.reduce(function(s, x) { return s + (x.capital || 0) + (x.canjeCapital || 0); }, 0);
+                updates[baseOrig + '/' + r + 'pagadoMayores'] = nuevo.reduce(function(s, x) { return s + (x.mayores || 0); }, 0);
+            });
+            await db.ref().update(updates);
+            _mvFactMoviendo = false;
+            cerrarMoverFacturas();
+            alert('✓ ' + tild.length + ' factura' + (tild.length > 1 ? 's movidas' : ' movida') + ' a ' + d.emp.nombre + ' · ' + d.proy.nombre
+                + (nArch ? ' (con ' + nArch + ' archivo' + (nArch > 1 ? 's' : '') + ')' : '') + '.\n\nCambiá a ese proyecto (arriba, selector de empresa/proyecto) para verlas.');
+        } catch (e) {
+            _mvFactMoviendo = false;
+            if (btn) btn.disabled = false;
+            if (st) st.textContent = '❌ No se pudo mover (no se cambió nada): ' + (e && e.message || e);
+        }
+    }
+
     function persistirServicios()   { return _colPersist('servicios', REF_SERVICIOS, servicios).catch(function(e){ console.error(e); }); }
     function persistirIngGeneral()  { return _colPersist('ingGeneral', REF_ING_GENERAL, ingGeneral).catch(function(e){ console.error(e); alert('Error al guardar el movimiento de caja/banco. Revisá la conexión e intentá de nuevo.'); }); }
     function persistirDesarrollos() { return _colPersist('desarrollos', REF_DESARROLLOS, desarrollos).catch(function(e){ console.error(e); }); }
@@ -50358,6 +50706,50 @@
       <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px;">
         <button class="btn btn-outline btn-sm" onclick="cerrarMoverAlquileres()">Cancelar</button>
         <button class="btn btn-gold btn-sm" onclick="confirmarMoverAlquileres()">🔀 Mover seleccionados</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════ MODAL: MOVER FACTURAS A OTRO PROYECTO (v602) ═══════════════ -->
+<div class="modal" id="modalMoverFact">
+  <div class="modal-box" style="max-width:620px;">
+    <div class="modal-head">
+      <h2>🔀 Mover facturas a otro proyecto</h2>
+      <button class="modal-close" onclick="cerrarMoverFacturas()">✕</button>
+    </div>
+    <div style="padding:18px 20px;">
+      <p style="font-size:13px;color:var(--text-2);line-height:1.6;margin-bottom:12px;">
+        Para una factura que se cargó en el proyecto equivocado. Se lleva sus <strong>pagos, retenciones, Orden de Pago y archivos</strong> (el PDF y los comprobantes de transferencia): se quita de acá y aparece allá, con el mismo número de OP.
+      </p>
+      <div class="form-group" style="margin-bottom:10px;">
+        <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span>Facturas a mover</span>
+          <span style="font-weight:400;font-size:11px;">
+            <a href="javascript:void(0)" onclick="_mvFactMarcarVisibles(true)" style="color:var(--gold);">Tildar las de la lista</a> ·
+            <a href="javascript:void(0)" onclick="_mvFactMarcarVisibles(false)" style="color:var(--gold);">Ninguna</a>
+          </span>
+        </label>
+        <input type="text" class="search-input" id="mvFactBuscar" oninput="_mvFactPintarLista()" placeholder="Buscar por proveedor, N° o fecha…" style="margin-bottom:6px;width:100%;">
+        <div id="mvFactLista" style="max-height:240px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:6px 8px;"></div>
+        <div id="mvFactCant" style="font-size:11px;color:var(--text-3);margin-top:4px;"></div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <div class="form-group" style="flex:1;min-width:200px;">
+          <label for="mvFactEmpresa">Empresa destino</label>
+          <select id="mvFactEmpresa" onchange="_mvFactPoblarProyectos();_mvFactDestinoCambio()"></select>
+        </div>
+        <div class="form-group" style="flex:1;min-width:200px;">
+          <label for="mvFactProyecto">Proyecto destino</label>
+          <select id="mvFactProyecto" onchange="_mvFactDestinoCambio()"></select>
+        </div>
+      </div>
+      <div id="mvFactCuentas"></div>
+      <div id="mvFactAvisos" style="font-size:12px;line-height:1.5;"></div>
+      <div id="mvFactEstado" style="font-size:12px;color:var(--text-3);margin-top:6px;"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px;">
+        <button class="btn btn-outline btn-sm" onclick="cerrarMoverFacturas()">Cancelar</button>
+        <button class="btn btn-gold btn-sm" id="mvFactBtn" onclick="confirmarMoverFacturas()">🔀 Mover las tildadas</button>
       </div>
     </div>
   </div>
