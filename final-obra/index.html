@@ -987,6 +987,9 @@
     var p = { nombre: String(v.nombre || ""), email: String(v.email || ""),
               m: Number(v.m) || 0 };
     if (v.del) p.del = 1;
+    // Rubro (gremio) de la persona: id de datos.rubros. Sólo se guarda si hay
+    // uno, como `resp` en el ítem: una persona vieja se lee igual que una sin rubro.
+    if (v.rubro) p.rubro = String(v.rubro);
     return p;
   }
   // La foto se parte en dos: la ficha (esto) y los bytes (fotosData/<id>).
@@ -3707,23 +3710,70 @@
     });
   }
 
+  /* ---- Rubro de cada responsable ----
+     Es el gremio de la persona (pintor, carpintero…) y apunta a un rubro del
+     tablero. «Revisión con el propietario» no es un gremio: no se ofrece. Si
+     el rubro se fusionó o está en la papelera, la persona queda sin rubro a
+     la vista (la clave vieja no se toca hasta que alguien elija otro). */
+  function rubrosDeGente(){
+    return rubrosOrdenados().filter(function(r){ return r !== RUBRO_REVISION; });
+  }
+  function personaRubro(pid){
+    var p = datos.personas[pid], r = p && p.rubro;
+    return (r && datos.rubros[r] && !datos.rubros[r].del && r !== RUBRO_REVISION) ? r : "";
+  }
+  function opcionesRubro(elegido, vacio){
+    return '<option value="">' + esc(vacio) + '</option>' +
+      rubrosDeGente().map(function(r){
+        return '<option value="' + esc(r) + '"' + (r === elegido ? " selected" : "") + '>' + esc(rubroNom(r)) + '</option>';
+      }).join("");
+  }
+  function ponerRubroPersona(pid, rid){
+    var p = datos.personas[pid];
+    if (!p || (p.rubro || "") === (rid || "")) return;
+    // Vacío SACA la clave en vez de escribir "": normPersona no copia un vacío
+    // y el eco de la nube volvería con otra firma (mismo criterio que `com`).
+    if (rid) p.rubro = rid; else delete p.rubro;
+    subir("personas", pid, p);
+  }
+
   function modalResponsable(iid){
     var it = datos.items[iid];
     if (!it) return;
+    // Rubro de la tarea, si es un gremio: sirve para proponerlo al cargar a
+    // alguien nuevo y para poner primero a la gente de ese gremio.
+    var rTarea = (it.rubro !== RUBRO_REVISION && datos.rubros[it.rubro] && !datos.rubros[it.rubro].del) ? it.rubro : "";
     var lista = personasOrdenadas();
+    if (rTarea) lista.sort(function(a, b){
+      return (personaRubro(b) === rTarea) - (personaRubro(a) === rTarea);   // sort estable: el resto sigue por nombre
+    });
+    var actual = it.resp && datos.personas[it.resp] && !datos.personas[it.resp].del ? it.resp : "";
     abrirModal('<h2>Responsable</h2>' +
       '<div class="ayuda">' + esc(it.texto) + '</div>' +
       (lista.length
         ? '<div class="rejilla" id="rPersonas">' + lista.map(function(pid){
+            var r = personaRubro(pid);
             return '<button data-p="' + esc(pid) + '"' + (it.resp === pid ? ' class="act"' : "") + '>' +
-                   esc(datos.personas[pid].nombre || datos.personas[pid].email) + '</button>';
+                   esc(datos.personas[pid].nombre || datos.personas[pid].email) +
+                   (r ? ' <span style="opacity:.7">· ' + esc(rubroNom(r)) + '</span>' : "") + '</button>';
           }).join("") + '</div>' +
+          (actual
+            ? '<label class="ayuda" for="rRubroResp" style="display:block;margin-bottom:4px">Rubro de ' + esc(personaNom(actual)) + '</label>' +
+              '<select class="campo" id="rRubroResp">' + opcionesRubro(personaRubro(actual), "Sin rubro") + '</select>'
+            : "") +
           (it.resp ? '<button class="bfull sec" id="rQuitar">Sacar el responsable</button>' : "")
         : '<div class="ayuda">Todavía no hay nadie cargado.</div>') +
       '<h3>Agregar a alguien</h3>' +
-      '<input class="campo" id="rNom" placeholder="Nombre (ej: Juan, pintor)">' +
+      '<input class="campo" id="rNom" placeholder="Nombre (ej: Juan)">' +
+      '<select class="campo" id="rRubro" aria-label="Rubro">' + opcionesRubro(rTarea, "Rubro (opcional)") + '</select>' +
       '<input class="campo" id="rMail" type="email" inputmode="email" placeholder="Mail (para poder avisarle)">' +
       '<button class="bfull sec" id="rCrear">Agregar y asignar</button>');
+
+    if ($("rRubroResp")) $("rRubroResp").addEventListener("change", function(){
+      ponerRubroPersona(actual, this.value);
+      modalResponsable(iid);   // repinta los botones con el rubro nuevo
+      toast(this.value ? "Rubro: " + rubroNom(this.value) : "Sin rubro");
+    });
 
     if ($("rPersonas")) $("rPersonas").addEventListener("click", function(e){
       var b = e.target.closest("button[data-p]"); if (!b) return;
@@ -3738,6 +3788,7 @@
       if (!nom) { $("rNom").focus(); return; }
       var pid = "p_" + uid();
       datos.personas[pid] = { nombre: nom, email: $("rMail").value.trim(), m: 0 };
+      if ($("rRubro").value) datos.personas[pid].rubro = $("rRubro").value;
       subir("personas", pid, datos.personas[pid]);
       tocarItem(iid, { resp: pid });
       cerrarModal(); render(); toast("Asignado a " + nom);
@@ -4188,7 +4239,10 @@
     var ps = personasOrdenadas();
     if (ps.length) {
       L.push("PERSONAS (id=nombre):");
-      ps.forEach(function(pid){ L.push("  " + pid + "=" + datos.personas[pid].nombre); });
+      ps.forEach(function(pid){
+        var r = personaRubro(pid);
+        L.push("  " + pid + "=" + datos.personas[pid].nombre + (r ? " (" + rubroNom(r) + ")" : ""));
+      });
     }
     L.push("PENDIENTES (id|lugar|rubro|texto):");
     // Las tareas de la revisión con el propietario van PRIMERO: son las que se están moviendo ahora, y con el tope de 600 el
@@ -4545,7 +4599,8 @@
         ? '<div class="ayuda">Le llega a cada uno la lista de lo que tiene a su nombre y todavía no está hecho.</div>' +
           '<div id="avLista">' + ps.map(function(pid){
             var p = datos.personas[pid], n = pendientesDe(pid).length;
-            return '<div class="item"><span class="txt">' + esc(p.nombre) +
+            var r = personaRubro(pid);
+            return '<div class="item"><span class="txt">' + esc(p.nombre) + (r ? ' · ' + esc(rubroNom(r)) : "") +
                    '<span class="marca" style="display:block">' + (p.email ? esc(p.email) : "⚠ sin mail") + ' · ' +
                    n + (n === 1 ? " pendiente" : " pendientes") + '</span></span>' +
                    (p.email ? '<button class="bt" data-av="' + esc(pid) + '">Avisar</button>' : "") + '</div>';
