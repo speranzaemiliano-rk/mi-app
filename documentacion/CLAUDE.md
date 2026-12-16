@@ -87,6 +87,19 @@ Dos cosas a respetar en `_graphToken()`:
 
 **Lo que hay que hacer una vez en Entra** (el mismo registro de app que ya usa el botón «Continuar con Microsoft»): Permisos de API → Microsoft Graph → delegados → `Files.ReadWrite` y `offline_access`, y después **conceder consentimiento de administrador**.
 
+## Archivos en Firebase Storage (v10)
+
+El contenido puede ir a **Cloud Storage** en vez de a la base: el GB cuesta unas 200 veces menos (5 GB sin cargo en buckets de `us-central1`/`us-east1`/`us-west1`) y no hay que partir ni pasar a base64. **El índice sigue en la base** (docs, carpetas, versiones). Ruta: `documentacion/<docId>/v<n>` (n = número de versión).
+
+- **Interruptor:** `global/config/docuStorage` (`true` = los archivos NUEVOS y las versiones nuevas van a Storage). Se escucha con `on('value')` → `_usaStorage`. Se prende desde 🔧 → «Dónde se guardan los archivos» (sólo superadmin/admin), y el botón se habilita recién después de **Probar Storage** (sube, lee y borra un archivo chiquito). Apagado, todo funciona como antes.
+- **Leer no depende del interruptor:** cada documento y cada registro de versión dice dónde está su contenido con `sto: 1`. `_leerArchivo` mira `d.sto`; `_blobDeVersion(id, n, reg)` mira `reg.sto` (ahora recibe el número de versión `n`, que es el nombre del objeto en Storage). Así conviven los dos lugares durante la mudanza.
+- **Mudanza** (`pasarAStorage`): recorre las obras de a un proyecto (nunca lee la raíz `documentacion`, que traería todo el contenido), copia la versión vigente y las anteriores, **verifica que se pueda leer** y recién ahí marca `sto: 1`. No borra nada; se puede repetir (saltea lo ya copiado). **Liberar la base** (`liberarBase`) borra `documentacion/archivos/<id>` sólo si la vigente y todas las anteriores tienen `sto` y la vigente se lee de Storage.
+- **Borrar un documento** anota primero qué versiones están en Storage (de `versiones/<id>`) y después de borrar el índice borra esos objetos.
+- **Reglas de Storage** (`storage.rules` en la raíz del repo, se pegan a mano en Firebase → Storage → Reglas): Storage no puede leer `roles` de la base, así que piden sesión iniciada y dejan **leer por ruta exacta (`get`), nunca listar**; el id del documento sale del índice, protegido por rol. Tope 30 MB por objeto.
+- **CORS:** leer el archivo desde el navegador (`getDownloadURL` + `fetch`) necesita CORS en el bucket: `documentacion/storage-cors.json`, aplicado con `gsutil cors set storage-cors.json gs://modo-prueba-bb8c2.firebasestorage.app` (Cloud Shell). Sin eso `_leerSto` falla con un mensaje que lo dice.
+
+Prueba: `t3` (38 chequeos con un Storage de mentira: apagado va a la base, prueba que falla por reglas y que anda, prender, subir y versionar en Storage, leer versiones de los dos lugares, mudanza con un documento sin contenido, repetir no duplica, liberar, borrar quita de Storage, apagar).
+
 ## Diagnóstico (🔧)
 
 Hace **las mismas operaciones que la app** —leer `empresas`, leer el índice de la obra, escribir y borrar, y revisar el editor de planillas— y dice cuál falló. Existe porque «permiso denegado» a secas no distingue entre *falta publicar la rama de reglas* y *esta cuenta no tiene rol*, que se arreglan en lugares distintos; y porque Firebase, cuando falta la rama, **no falla con estrépito**: niega todo y la pantalla se ve vacía, como ya pasó con `cajaDiaria`. Si algo falla, muestra la rama de reglas lista para copiar. `_esPermiso()`/`_txtError()` traducen el `PERMISSION_DENIED` crudo en el resto de la pantalla.

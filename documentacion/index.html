@@ -308,6 +308,7 @@ tr.it2.dropin td{background:var(--accPale)!important}
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-storage-compat.js"></script>
 <script src="config.js"></script>
 <script>
 /* ══════════════════════════════════════════════════════════════════════
@@ -387,7 +388,8 @@ var MAX_BYTES  = MAX_MB * 1024 * 1024;
 var PEDAZO     = 512 * 1024;          // tamaño de cada pedazo de base64
 var ETIQUETAS  = CFG.etiquetas || [];
 
-var db = null, auth = null;
+var db = null, auth = null, sto = null;
+var _usaStorage = false;              // global/config/docuStorage: archivos nuevos a Storage
 var uid = '', mail = '', rol = '', puedeEditar = false;
 var empresas = [];                     // [{id, nombre, proyectos:[{id,nombre}]}]
 var empId = '', proyId = '';
@@ -467,6 +469,7 @@ function bloquear(tit, txt, accionHTML){
   try {
     firebase.initializeApp(CFG.firebase);
     db = firebase.database(); auth = firebase.auth();
+    try { sto = firebase.storage ? firebase.storage() : null; } catch (e) { sto = null; }
   } catch (e) {
     bloquear('No se pudo conectar', 'Revisá config.js: falta o está mal la configuración de Firebase.');
     return;
@@ -505,6 +508,8 @@ function bloquear(tit, txt, accionHTML){
       db.ref('global/config/googleClientId').once('value')
         .then(function(g){ _gClientId = (g.val() || '').trim(); })
         .catch(function(){});
+      db.ref('global/config/docuStorage').on('value', function(g){ _usaStorage = g.val() === true && !!sto; },
+        function(){ _usaStorage = false; });
       cargarEmpresas();
     }).catch(function(){
       bloquear('No se pudo leer tu permiso',
@@ -1856,13 +1861,18 @@ function subirUno(file, onProgreso, carpetaId){
     if (f.size > MAX_BYTES) {
       throw new Error('pesa ' + peso(f.size) + ' y el tope es ' + MAX_MB + ' MB');
     }
-    return _leerBase64(f).then(function(b64){
-      var id = db.ref(basePath() + '/docs').push().key;
-      // Primero el contenido, de a un pedazo (así se ve el avance de verdad y
-      // ninguna escritura pasa el tope de la base). El índice se escribe AL
-      // FINAL: si la subida se corta a la mitad, el documento no aparece
-      // listado como si estuviera completo.
-      return _subirPartes(id, 1, b64, onProgreso).then(function(partes){
+    var id = db.ref(basePath() + '/docs').push().key;
+    // Primero el contenido (en Storage, o en la base de a un pedazo: así se ve
+    // el avance de verdad y ninguna escritura pasa el tope). El índice se
+    // escribe AL FINAL: si la subida se corta a la mitad, el documento no
+    // aparece listado como si estuviera completo.
+    var contenido = _usaStorage
+      ? _subirSto(id, 1, f, f.name, onProgreso).then(function(){ return { partes: 0, sto: 1 }; })
+      : _leerBase64(f).then(function(b64){ return _subirPartes(id, 1, b64, onProgreso); })
+          .then(function(partes){ return { partes: partes, sto: null }; });
+    return contenido.then(function(c){
+      var partes = c.partes;
+      return Promise.resolve().then(function(){
         return db.ref(basePath() + '/docs/' + id).set({
           nombre: f.name,
           carpeta: carpetaId != null ? carpetaId : (carpActual || ''),
@@ -1873,6 +1883,7 @@ function subirUno(file, onProgreso, carpetaId){
           tam: f.size,
           tamOrig: file.size,
           partes: partes,
+          sto: c.sto,
           ver: 1,
           creado: Date.now(), por: uid, porMail: mail
         });
@@ -1912,6 +1923,7 @@ function _blobABase64(blob){
 
 /* ── Leer un archivo (sólo cuando alguien lo pide) ─────────────────── */
 function _leerArchivo(id, d){
+  if (d && d.sto) return _leerSto(id, d.ver || 1, d.mime);
   return db.ref(_rutaPartes(id, d && d.ver)).once('value').then(function(s){
     var v = s.val();
     if (!v) throw new Error('El contenido de este documento no está en la base.');
@@ -2043,12 +2055,228 @@ function borrarDoc(id){
   // El índice primero: si lo segundo fallara, queda un archivo huérfano
   // ocupando lugar, que es mucho menos grave que un documento listado cuyo
   // contenido ya no existe.
-  db.ref(basePath() + '/docs/' + id).remove().then(function(){
+  // Lo que esté en Storage se anota ANTES de borrar el índice y las versiones,
+  // que es donde dice qué versión está allá.
+  var enSto = d.sto ? [d.ver || 1] : [];
+  db.ref('documentacion/versiones/' + id).once('value').then(function(s){
+    var v = s.val() || {};
+    Object.keys(v).forEach(function(k){ if (v[k] && v[k].sto) enSto.push(k); });
+  }).catch(function(){}).then(function(){
+    return db.ref(basePath() + '/docs/' + id).remove();
+  }).then(function(){
     return db.ref('documentacion/archivos/' + id).remove();
   }).then(function(){
     return db.ref('documentacion/versiones/' + id).remove();
+  }).then(function(){
+    return Promise.all(enSto.map(function(n){ return _borrarSto(id, n); }));
   }).then(function(){ aviso('Documento borrado.'); })
     .catch(function(){ aviso('No se pudo borrar del todo.'); });
+}
+
+
+/* ══════════════════════════════════════════════════════════════════
+   ARCHIVOS EN FIREBASE STORAGE
+
+   El contenido de los archivos puede ir a Cloud Storage en vez de a la base:
+   ahí el GB cuesta unas 200 veces menos y no hay que partir ni pasar a base64.
+   El índice (docs, carpetas, versiones) sigue en la base, igual que siempre.
+
+   Se prende con `global/config/docuStorage = true` desde 🔧 → «Dónde se
+   guardan los archivos», y sólo después de una prueba que sube, lee y borra
+   un archivo chiquito. Apagado, todo sigue como antes. Leer NO depende del
+   interruptor: cada documento (y cada registro de versión) dice dónde está su
+   contenido con `sto: 1`, así conviven los dos lugares durante la mudanza.
+
+     Storage: documentacion/<docId>/v<n>      (n = número de versión)
+
+   Las reglas de Storage no pueden leer `roles` de la base: piden sesión
+   iniciada y permiten leer un archivo sólo por su ruta exacta (no listar).
+   El id del documento sale del índice, que sí está protegido por rol.
+   ══════════════════════════════════════════════════════════════════ */
+function _rutaSto(docId, n){ return 'documentacion/' + docId + '/v' + (n || 1); }
+function _subirSto(docId, n, blob, nombre, onProgreso){
+  return new Promise(function(res, rej){
+    var tarea = sto.ref(_rutaSto(docId, n)).put(blob, {
+      contentType: blob.type || 'application/octet-stream',
+      customMetadata: { nombre: String(nombre || ''), por: String(mail || '') }
+    });
+    tarea.on('state_changed', function(s){
+      if (onProgreso && s.totalBytes) onProgreso(Math.round(s.bytesTransferred / s.totalBytes * 96));
+    }, function(e){ rej(_errSto(e)); }, function(){ res(); });
+  });
+}
+function _leerSto(docId, n, mime){
+  return sto.ref(_rutaSto(docId, n)).getDownloadURL().then(function(url){
+    return fetch(url).catch(function(){
+      throw new Error('No se pudo leer el archivo de Storage. Si es la primera vez, falta habilitar CORS del bucket (🔧 → «Dónde se guardan los archivos»).');
+    });
+  }).then(function(r){
+    if (!r.ok) throw new Error('Storage respondió ' + r.status + '.');
+    return r.blob();
+  }).then(function(b){
+    return (mime && b.type !== mime) ? b.slice(0, b.size, mime) : b;
+  }).catch(function(e){ throw _errSto(e); });
+}
+function _borrarSto(docId, n){
+  if (!sto) return Promise.resolve();
+  return sto.ref(_rutaSto(docId, n)).delete().catch(function(e){
+    if (e && e.code === 'storage/object-not-found') return;
+    console.warn('No se pudo borrar de Storage ' + _rutaSto(docId, n), e);
+  });
+}
+function _errSto(e){
+  var c = (e && e.code) || '';
+  if (c === 'storage/unauthorized') return new Error('Storage negó el permiso: falta publicar las reglas de Storage.');
+  if (c === 'storage/bucket-not-found' || c === 'storage/project-not-found' || c === 'storage/no-default-bucket')
+    return new Error('Todavía no está creado el espacio de Storage en Firebase.');
+  if (c === 'storage/quota-exceeded') return new Error('Storage llegó al límite del plan.');
+  if (c === 'storage/unauthenticated') return new Error('Se cerró la sesión. Volvé a entrar.');
+  return e instanceof Error ? e : new Error(String(e || 'error de Storage'));
+}
+
+/* ── Panel «Dónde se guardan los archivos» (superadmin y admin) ─────── */
+var _stoProbado = false;
+function panelArchivos(){
+  var admin = rol === 'superadmin' || rol === 'admin';
+  modal('<h3>Dónde se guardan los archivos</h3>' +
+    '<div class="sub">' + (_usaStorage ? 'Los archivos nuevos van a <b>Firebase Storage</b>.' : 'Los archivos nuevos van a la <b>base de datos</b> (como siempre).') + '</div>' +
+    '<ol style="color:var(--ink2);font-size:12.5px;line-height:1.7;padding-left:19px;margin:0 0 6px">' +
+      '<li><b>Probar Storage</b>: sube, lee y borra un archivo chiquito.</li>' +
+      '<li><b>Guardar los nuevos en Storage</b>: se habilita cuando la prueba sale bien.</li>' +
+      '<li><b>Pasar los existentes</b>: copia a Storage los archivos que están en la base. No borra nada.</li>' +
+      '<li><b>Liberar la base</b>: borra de la base sólo lo que ya está copiado en Storage.</li>' +
+    '</ol>' +
+    '<div id="sEstado" style="font-size:12.5px;line-height:1.6;min-height:20px;margin:8px 0;color:var(--ink2);white-space:pre-line"></div>' +
+    '<div class="pie" style="flex-wrap:wrap">' +
+      '<button class="btn" id="sCerrar">Cerrar</button>' +
+      (admin ? '<button class="btn" id="sProbar">Probar Storage</button>' +
+        (_usaStorage ? '<button class="btn" id="sApagar">Volver a la base</button>'
+                     : '<button class="btn pri" id="sPrender"' + (_stoProbado ? '' : ' disabled') + '>Guardar los nuevos en Storage</button>') +
+        '<button class="btn" id="sPasar">Pasar los existentes</button>' +
+        '<button class="btn" id="sLiberar">Liberar la base</button>' : '') +
+    '</div>');
+  var est = document.getElementById('sEstado');
+  function decir(t, mal){ est.style.color = mal ? 'var(--bad)' : 'var(--ink2)'; est.textContent = t; }
+  if (!admin) decir('Sólo superadmin o admin pueden cambiar esto.');
+  if (!sto) decir('Falta la librería de Storage en la página.', true);
+  document.getElementById('sCerrar').onclick = cerrarModal;
+  if (!admin) return;
+  document.getElementById('sProbar').onclick = function(){
+    decir('Probando…');
+    probarStorage().then(function(){
+      _stoProbado = true; decir('Storage anda: subió, leyó y borró el archivo de prueba.');
+      var b = document.getElementById('sPrender'); if (b) b.disabled = false;
+    }).catch(function(e){ decir('Falló: ' + e.message, true); });
+  };
+  var pr = document.getElementById('sPrender');
+  if (pr) pr.onclick = function(){
+    db.ref('global/config/docuStorage').set(true).then(function(){
+      _usaStorage = true; aviso('Listo: los archivos nuevos van a Storage.'); panelArchivos();
+    }).catch(function(e){ decir('No se pudo guardar: ' + _txtError(e), true); });
+  };
+  var ap = document.getElementById('sApagar');
+  if (ap) ap.onclick = function(){
+    db.ref('global/config/docuStorage').set(false).then(function(){
+      _usaStorage = false; aviso('Los archivos nuevos vuelven a la base.'); panelArchivos();
+    }).catch(function(e){ decir('No se pudo guardar: ' + _txtError(e), true); });
+  };
+  document.getElementById('sPasar').onclick = function(){
+    if (!_stoProbado && !_usaStorage) { decir('Primero tocá «Probar Storage».', true); return; }
+    this.disabled = true;
+    pasarAStorage(function(t){ decir(t); }).then(function(r){
+      decir('Listo. Copiados a Storage: ' + r.copiados + ' archivo(s)' + (r.versiones ? ' y ' + r.versiones + ' versión(es) anterior(es)' : '') +
+            '. Ya estaban: ' + r.yaEstaban + '.' + (r.errores.length ? '\nNo se pudieron copiar ' + r.errores.length + ':\n' + r.errores.slice(0, 8).join('\n') : '') +
+            '\nTodavía no se borró nada de la base.', r.errores.length > 0);
+    }).catch(function(e){ decir('Se cortó: ' + e.message, true); });
+  };
+  document.getElementById('sLiberar').onclick = function(){
+    if (!confirm('¿Borrar de la base los archivos que ya están copiados en Storage?\n\n' +
+                 'Sólo se borra lo que tiene su copia en Storage, revisada una por una. No se puede deshacer.')) return;
+    this.disabled = true;
+    liberarBase(function(t){ decir(t); }).then(function(r){
+      decir('Listo. Se liberaron ' + r.liberados + ' archivo(s) de la base.' +
+            (r.pendientes ? '\nQuedan ' + r.pendientes + ' sin copia en Storage: no se tocaron.' : ''), false);
+    }).catch(function(e){ decir('Se cortó: ' + e.message, true); });
+  };
+}
+function probarStorage(){
+  if (!sto) return Promise.reject(new Error('falta la librería de Storage.'));
+  var id = '_prueba_' + Date.now().toString(36), txt = 'prueba ' + new Date().toISOString();
+  return _subirSto(id, 1, new Blob([txt], { type: 'text/plain' }), 'prueba.txt')
+    .catch(function(e){ throw new Error('no se pudo subir. ' + e.message); })
+    .then(function(){ return _leerSto(id, 1, 'text/plain'); })
+    .then(function(b){ return new Promise(function(res, rej){
+      var fr = new FileReader(); fr.onload = function(){ res(String(fr.result)); };
+      fr.onerror = function(){ rej(new Error('no se pudo leer lo que volvió.')); }; fr.readAsText(b); }); })
+    .then(function(t){ if (t !== txt) throw new Error('lo que volvió no coincide con lo que se subió.'); })
+    .then(function(){ return sto.ref(_rutaSto(id, 1)).delete().catch(function(e){ throw new Error('no se pudo borrar. ' + _errSto(e).message); }); });
+}
+// Todos los documentos de todas las obras, de a un proyecto por vez (nunca se
+// lee la raíz `documentacion` entera: traería todo el contenido de golpe).
+function _todosLosDocs(){
+  var lista = [];
+  return empresas.reduce(function(p, e){
+    return e.proyectos.reduce(function(p2, pr){
+      return p2.then(function(){
+        var base = 'documentacion/' + e.id + '/' + pr.id + '/docs';
+        return db.ref(base).once('value').then(function(s){
+          var v = s.val() || {};
+          Object.keys(v).forEach(function(id){ lista.push({ id: id, d: v[id], ruta: base + '/' + id, obra: (e.nombre || e.id) + ' / ' + (pr.nombre || pr.id) }); });
+        });
+      });
+    }, p);
+  }, Promise.resolve()).then(function(){ return lista; });
+}
+function pasarAStorage(avance){
+  var r = { copiados: 0, versiones: 0, yaEstaban: 0, errores: [] };
+  return _todosLosDocs().then(function(lista){
+    return lista.reduce(function(p, x, i){
+      return p.then(function(){
+        avance('Copiando ' + (i + 1) + ' de ' + lista.length + ': ' + (x.d.nombre || x.id) + '…');
+        var d = x.d, n = d.ver || 1;
+        var actual = d.sto ? (r.yaEstaban++, Promise.resolve()) :
+          _leerArchivo(x.id, d).then(function(b){ return _subirSto(x.id, n, b, d.nombre); })
+            .then(function(){ return _leerSto(x.id, n); })   // se verifica que se pueda leer
+            .then(function(b){ if (b.size !== (d.tam || b.size)) throw new Error('el tamaño no coincide'); })
+            .then(function(){ return db.ref(x.ruta).update({ sto: 1 }); })
+            .then(function(){ r.copiados++; });
+        return actual.then(function(){
+          return db.ref('documentacion/versiones/' + x.id).once('value');
+        }).then(function(s){
+          var v = s.val() || {};
+          return Object.keys(v).reduce(function(p2, k){
+            var reg = v[k]; if (!reg || reg.sto) return p2;
+            return p2.then(function(){
+              return _leerArchivo(x.id, { ver: reg.ver, mime: d.mime })
+                .then(function(b){ return _subirSto(x.id, k, b, d.nombre); })
+                .then(function(){ return db.ref('documentacion/versiones/' + x.id + '/' + k).update({ sto: 1 }); })
+                .then(function(){ r.versiones++; });
+            });
+          }, Promise.resolve());
+        }).catch(function(e){ r.errores.push(x.obra + ' · ' + (d.nombre || x.id) + ': ' + (e && e.message ? e.message : e)); });
+      });
+    }, Promise.resolve());
+  }).then(function(){ return r; });
+}
+// Borra de la base el contenido de un documento SÓLO si la versión vigente y
+// todas las anteriores tienen `sto` y la vigente se puede leer de Storage.
+function liberarBase(avance){
+  var r = { liberados: 0, pendientes: 0 };
+  return _todosLosDocs().then(function(lista){
+    return lista.reduce(function(p, x, i){
+      return p.then(function(){
+        avance('Revisando ' + (i + 1) + ' de ' + lista.length + '…');
+        if (!x.d.sto) { r.pendientes++; return; }
+        return db.ref('documentacion/versiones/' + x.id).once('value').then(function(s){
+          var v = s.val() || {};
+          if (Object.keys(v).some(function(k){ return v[k] && !v[k].sto; })) { r.pendientes++; return; }
+          return _leerSto(x.id, x.d.ver || 1).then(function(){
+            return db.ref('documentacion/archivos/' + x.id).remove();
+          }).then(function(){ r.liberados++; });
+        }).catch(function(){ r.pendientes++; });
+      });
+    }, Promise.resolve());
+  }).then(function(){ return r; });
 }
 
 /* ── Diagnóstico ───────────────────────────────────────────────────
@@ -2133,7 +2361,11 @@ function diagnostico(){
           '<button class="btn sm" id="dCopiar" style="margin-top:8px">Copiar</button>' +
           '</div>'
         : '<div style="margin-top:14px;color:var(--ok);font-size:13px">Todo en orden.</div>') +
-      '<div class="pie"><button class="btn pri" id="dCerrar">Cerrar</button></div>');
+      '<div class="pie">' +
+        ((rol === 'superadmin' || rol === 'admin') ? '<button class="btn" id="dArch">Dónde se guardan los archivos</button>' : '') +
+        '<button class="btn pri" id="dCerrar">Cerrar</button></div>');
+    var dA = document.getElementById('dArch');
+    if (dA) dA.onclick = panelArchivos;
     var c = document.getElementById('dCopiar');
     if (c) c.onclick = function(){
       var t = document.querySelector('#modal textarea');
@@ -2635,15 +2867,18 @@ function _guardarVersion(id, blob, origen){
   var d = docs[id];
   var verAnterior = d.ver || null;
   var verNueva = (d.ver || 1) + 1;
-  return _blobABase64(blob).then(function(b64){
-    return _subirPartes(id, verNueva, b64, null);
-  }).then(function(partes){
+  var guardar = _usaStorage
+    ? _subirSto(id, verNueva, blob, d.nombre).then(function(){ return { partes: 0, sto: 1 }; })
+    : _blobABase64(blob).then(function(b64){ return _subirPartes(id, verNueva, b64, null); })
+        .then(function(partes){ return { partes: partes, sto: null }; });
+  return guardar.then(function(c){
+    var partes = c.partes;
     return db.ref('documentacion/versiones/' + id + '/' + (d.ver || 1)).set({
-      ver: verAnterior, tam: d.tam || 0, partes: d.partes || 0,
+      ver: verAnterior, tam: d.tam || 0, partes: d.partes || 0, sto: d.sto ? 1 : null,
       creado: d.creado || 0, porMail: d.porMail || '', origen: d.origen || 'subida'
     }).then(function(){
       return db.ref(basePath() + '/docs/' + id).update({
-        tam: blob.size, partes: partes, ver: verNueva,
+        tam: blob.size, partes: partes, sto: c.sto, ver: verNueva,
         origen: origen || 'edicion', mod: Date.now(), modPor: mail
       });
     });
@@ -2683,15 +2918,16 @@ function verVersiones(id){
     });
   });
 }
-function _blobDeVersion(id, reg){
-  // `reg.ver` dice de dónde sale esa versión: null = la ruta vieja, de antes
-  // de que existieran las versiones.
+function _blobDeVersion(id, n, reg){
+  // `reg.sto`: esa versión está en Storage, en v<n>. Si no, `reg.ver` dice de
+  // dónde sale en la base: null = la ruta vieja, de antes de las versiones.
+  if (reg && reg.sto) return _leerSto(id, n, (docs[id] || {}).mime);
   return _leerArchivo(id, { ver: reg.ver, mime: (docs[id] || {}).mime });
 }
 function bajarVersion(id, n, reg){
   var d = docs[id]; if (!d || !reg) return;
   aviso('Preparando la versión ' + n + '…');
-  _blobDeVersion(id, reg).then(function(blob){
+  _blobDeVersion(id, n, reg).then(function(blob){
     var url = URL.createObjectURL(blob), a = document.createElement('a');
     var punto = (d.nombre || '').lastIndexOf('.');
     a.href = url;
@@ -2707,7 +2943,7 @@ function restaurarVersion(id, n, reg){
                'No se borra nada: la versión actual (' + (d.ver || 1) + ') queda en el historial ' +
                'y la ' + n + ' pasa a ser la vigente.')) return;
   aviso('Restaurando…');
-  _blobDeVersion(id, reg).then(function(blob){
+  _blobDeVersion(id, n, reg).then(function(blob){
     return _guardarVersion(id, blob, 'restaurada de v' + n);
   }).then(function(ver){
     cerrarModal();
