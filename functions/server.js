@@ -1497,6 +1497,8 @@ async function mailGenerarRespuesta(asunto, cuerpo) {
 }
 
 let _mailBotCorriendo = false;
+let _mailPaso = '';        // en qué paso iba la última revisión (para el log de errores)
+let _mailUltimoError = null; // { fecha, detalle, veces } — lo muestra /mail/diag
 
 // Revisa la casilla por mails sin leer y responde cada uno. Devuelve cuántos procesó.
 async function mailBotRevisar() {
@@ -1517,14 +1519,24 @@ async function mailBotRevisar() {
 
     let procesados = 0, respondidos = 0;
     try {
+        _mailPaso = 'conectar e iniciar sesión (IMAP)';
         await client.connect();
+        _mailPaso = 'abrir la bandeja INBOX';
         const lock = await client.getMailboxLock('INBOX');
         try {
-            // Solo los no leídos
-            for await (const msg of client.fetch({ seen: false }, { source: true })) {
+            // Solo los no leídos. Primero se BAJAN todos y recién después se procesan:
+            // imapflow no deja mandar otros comandos (como marcar leído) mientras el
+            // fetch está abierto — hacerlo adentro del loop lo cuelga.
+            _mailPaso = 'leer los mails sin leer';
+            const pendientes = [];
+            for await (const msg of client.fetch({ seen: false }, { uid: true, source: true })) {
+                pendientes.push({ uid: msg.uid, source: msg.source });
+            }
+            for (const msg of pendientes) {
                 procesados++;
                 let parsed;
                 try { parsed = await simpleParser(msg.source); } catch (_) { parsed = null; }
+                _mailPaso = 'marcar un mail como leído';
                 await client.messageFlagsAdd(msg.uid, ['\\Seen'], { uid: true }); // marcar leído para no reprocesar
 
                 if (!parsed) continue;
@@ -1536,6 +1548,7 @@ async function mailBotRevisar() {
                 const cuerpo = parsed.text || (parsed.html ? String(parsed.html).replace(/<[^>]+>/g, ' ') : '');
                 const respuesta = await mailGenerarRespuesta(asunto, cuerpo);
 
+                _mailPaso = 'enviar la respuesta (SMTP)';
                 await transporter.sendMail({
                     from: '"' + BRAND_ASISTENTE + '" <' + user + '>',
                     to: from,
@@ -1551,6 +1564,7 @@ async function mailBotRevisar() {
         }
         await client.logout();
     } catch (e) {
+        e.mailPaso = _mailPaso;
         try { await client.logout(); } catch (_) {}
         _mailBotCorriendo = false;
         throw e;
@@ -1567,7 +1581,8 @@ app.get('/mail/diag', (req, res) => {
         appPasswordCargada: !!process.env.MAIL_BOT_APP_PASSWORD,
         geminiKeyCargada: !!process.env.GEMINI_API_KEY,
         permitidos: (process.env.MAIL_BOT_ALLOWED || '').split(',').map(s => s.trim()).filter(Boolean),
-        listoParaUsar: mailBotConfigurado() && !!process.env.GEMINI_API_KEY
+        listoParaUsar: mailBotConfigurado() && !!process.env.GEMINI_API_KEY,
+        ultimoError: _mailUltimoError
     });
 });
 
@@ -1575,6 +1590,14 @@ app.get('/mail/diag', (req, res) => {
 // mensajes genéricos como "Command failed" y guardar el detalle en otras propiedades).
 function detalleErrorMail(e) {
     var partes = [];
+    if (e.mailPaso) partes.push('Paso: ' + e.mailPaso);
+    // Sólo el NOMBRE del comando IMAP (LOGIN, SELECT, FETCH…): nunca el comando entero,
+    // que en un LOGIN lleva usuario y contraseña.
+    if (e.executedCommand) {
+        var verbo = String(e.executedCommand).trim().split(/\s+/)[1];
+        if (verbo && /^[A-Za-z]+$/.test(verbo)) partes.push('Comando IMAP: ' + verbo.toUpperCase());
+    }
+    if (e.responseStatus) partes.push('Estado: ' + e.responseStatus);
     if (e.authenticationFailed) partes.push('Falló la autenticación con Gmail (usuario/contraseña de aplicación incorrectos, o falta habilitar IMAP).');
     if (e.responseText) partes.push('Respuesta del servidor: ' + e.responseText);
     if (e.response && typeof e.response === 'string') partes.push('Respuesta: ' + e.response);
@@ -1598,9 +1621,24 @@ app.get('/mail/revisar', async (req, res) => {
 if (mailBotConfigurado()) {
     setInterval(function () {
         mailBotRevisar().then(function (r) {
+            if (_mailUltimoError && r && !r.yaCorriendo) {
+                console.log('[MailBot] volvió a funcionar después de ' + _mailUltimoError.veces + ' error(es).');
+                _mailUltimoError = null;
+            }
             if (r && r.respondidos) console.log('[MailBot] respondió ' + r.respondidos + ' mail(s).');
         }).catch(function (e) {
-            console.error('[MailBot] error:', e.message);
+            // Antes se logueaba sólo e.message, que en imapflow casi siempre es el genérico
+            // «Command failed». Ahora va el detalle (paso, comando, respuesta de Gmail), una vez
+            // cuando aparece o cambia, y después un recordatorio por hora para no llenar el log.
+            var detalle = detalleErrorMail(e) || '(sin detalle)';
+            var previo = _mailUltimoError;
+            var mismo = previo && previo.detalle === detalle && previo.mensaje === e.message;
+            _mailUltimoError = { fecha: new Date().toISOString(), mensaje: e.message, detalle: detalle, veces: mismo ? previo.veces + 1 : 1, desde: mismo ? previo.desde : new Date().toISOString() };
+            if (!mismo) {
+                console.error('[MailBot] error: ' + e.message + ' — ' + detalle);
+            } else if (_mailUltimoError.veces % 30 === 0) {
+                console.error('[MailBot] sigue fallando (' + _mailUltimoError.veces + ' veces desde ' + _mailUltimoError.desde + '): ' + e.message + ' — ' + detalle);
+            }
         });
     }, 120000);
     console.log('[MailBot] activo: revisando la casilla cada 2 minutos.');
