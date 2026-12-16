@@ -50,6 +50,18 @@ El sistema **sigue siendo el dueño del archivo**; Drive o OneDrive son un talle
 
 `_taller()` devuelve `{nombre, donde, boton, subir, bajar}` según `CFG.editor`. **Lo único que cambia entre los dos es DÓNDE se edita**: la subida, la vuelta y el guardado como versión nueva son el mismo código. El documento guarda `edItemId`/`edUrl`/`edProv`/`edSubido`/`edPor`, así se pueden traer los cambios aunque se haya cerrado la ventana o se siga desde otro equipo (`_edItem(d)` lee además el nombre viejo `msItemId`, de cuando el único camino era Microsoft).
 
+### Doble clic: se abre directo y vuelve solo (v9)
+
+Doble clic (o «Abrir en Google»/«Abrir en Excel» del menú) en una planilla, con permiso de edición, llama a `abrirPlanilla(id)`: sube la copia y la abre en otra pestaña **sin ventana de pasos** (`editarEnExcel`, el modal viejo de tres pasos, quedó sin usar). Si ya hay una copia de la persona de **esa misma versión** (`edVerSis === ver`) se reabre `edUrl` sin subir. Al volver a la pestaña del sistema (`visibilitychange`/`focus`, como mucho cada 15 s) `_revisarCopias()` mira la **huella** de cada copia (`_taller().marca`: `md5Checksum` en Drive, `cTag` en OneDrive) y, si cambió respecto de `edMarca`, la trae con `_guardarVersion` y actualiza `edMarca`/`edVerSis`. Reglas que cuidar:
+
+- **Nunca abre una ventana de permiso sin un clic**: sólo revisa si el token está vigente (`_taller().listo()`). Sin token, «Traer cambios ahora» del menú del archivo lo pide con ese clic (`traerCambiosAhora` → `_revisarUna(id, true)`, que también trae copias viejas sin `edMarca`).
+- **Ventanas emergentes**: con token vigente la pestaña se abre en blanco DENTRO del doble clic y después se le pone la dirección; si hubo que pedir permiso, esa ventana se lleva el gesto y una segunda la bloquearía el navegador, así que se muestra un modal con el botón para abrir.
+- Sólo revisa copias de **esa persona y ese proveedor** (`_copiaMia`). La marca nueva se **reserva con una transacción** antes de bajar el archivo (con el sistema abierto en dos pestañas sólo una guarda la versión) y si el guardado falla se devuelve la marca anterior.
+- Mientras se edita en Google, cada vuelta a la pestaña con cambios guarda una versión: es lo pedido («que vuelva solo») y las versiones no pisan nada.
+- Un PDF que la persona guarde a mano en la carpeta de trabajo **no se ve** con `drive.file` (sólo da acceso a lo que creó esta app): traerlo solo pediría un permiso más amplio de Drive.
+
+Prueba: `t2` (21 chequeos con un taller de mentira: sube y abre, sin cambios no guarda, vuelve solo como versión nueva, no repite, 15 s entre revisiones, sin permiso no revisa, reabre la copia sin subir, «Traer cambios ahora», versión nueva → copia nueva, botón cuando hubo que pedir permiso, no toca copias ajenas).
+
 ### `editor: 'google'` — Drive / Hojas de cálculo (el activo)
 
 Sheets abre un `.xlsx` en **modo Office**: lo edita y lo guarda en ese mismo formato, **sin convertirlo**, así que va y vuelve `.xlsx`. No necesita licencia paga. La fidelidad es buena pero no es Excel: en planillas con macros o formato muy armado puede haber diferencias.
