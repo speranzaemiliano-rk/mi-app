@@ -1017,7 +1017,10 @@ function abrirMenu(x, y, it){
   } else if (it && it.tipo === 'doc' && docs[it.id]) {
     var d = docs[it.id];
     op('Abrir', function(){ abrirDoc(it.id); }, 'Enter');
-    if (esExcel(d) && puedeEditar) op('Editar la planilla', function(){ editarEnExcel(it.id); });
+    if (esExcel(d) && puedeEditar) {
+      op(_taller().boton, function(){ abrirPlanilla(it.id); });
+      if (_edItem(d)) op('Traer cambios ahora', function(){ traerCambiosAhora(it.id); });
+    }
     op('Descargar', function(){ bajarDoc(it.id); });
     sep();
     op('Obtener información', function(){ infoDoc(it.id); }, k + 'I');
@@ -1942,7 +1945,7 @@ function abrirDoc(id){
     // Excel, Word y compañía no se pueden mostrar en el navegador. Si es una
     // planilla y la persona puede editar, el camino útil es Excel para la web;
     // el resto se baja.
-    if (esExcel(d) && puedeEditar) editarEnExcel(id);
+    if (esExcel(d) && puedeEditar) abrirPlanilla(id);
     else bajarDoc(id);
     return;
   }
@@ -2249,6 +2252,13 @@ function _gSubir(nombre, blob){
     }).then(function(r){ return r.ok ? r.json() : _gError(r).then(function(e){ throw e; }); });
   }).then(function(j){ return { id: j.id, url: j.webViewLink }; });
 }
+// Huella del contenido: md5 del .xlsx (Sheets lo guarda en modo Office, así
+// que es un archivo binario y Drive le calcula el md5); si faltara, la versión.
+function _gMarca(itemId){
+  return _gFetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(itemId) + '?fields=md5Checksum,version,modifiedTime')
+    .then(function(r){ return r.ok ? r.json() : _gError(r).then(function(e){ throw e; }); })
+    .then(function(j){ return j.md5Checksum || j.version || j.modifiedTime || ''; });
+}
 function _gBajar(itemId){
   return _gFetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(itemId) + '?alt=media')
     .then(function(r){ return r.ok ? r.blob() : _gError(r).then(function(e){ throw e; }); });
@@ -2378,10 +2388,18 @@ function _taller(){
                return { id: it.id, url: it.webUrl || '' }; }); },
              bajar: function(itemId){
                return _graph('/me/drive/items/' + encodeURIComponent(itemId) + '/content')
-                 .then(function(r){ return r.ok ? r.blob() : _msError(r).then(function(e){ throw e; }); }); } };
+                 .then(function(r){ return r.ok ? r.blob() : _msError(r).then(function(e){ throw e; }); }); },
+             listo: function(){ return !!(_msTok && _msTok.vence > Date.now() + 60000); },
+             // cTag cambia sólo cuando cambia el CONTENIDO (eTag también con el nombre).
+             marca: function(itemId){
+               return _graph('/me/drive/items/' + encodeURIComponent(itemId) + '?$select=cTag,eTag,lastModifiedDateTime')
+                 .then(function(r){ return r.ok ? r.json() : _msError(r).then(function(e){ throw e; }); })
+                 .then(function(j){ return j.cTag || j.eTag || j.lastModifiedDateTime || ''; }); } };
   }
   return { nombre: 'Hojas de cálculo de Google', donde: 'Google Drive', boton: 'Abrir en Google',
-           subir: _gSubir, bajar: _gBajar };
+           subir: _gSubir, bajar: _gBajar,
+           listo: function(){ return !!(_gTok && _gTok.vence > Date.now() + 60000); },
+           marca: _gMarca };
 }
 // Carpeta de trabajo: una por obra, para no mezclar proyectos.
 function _carpetaTrabajo(){
@@ -2447,6 +2465,148 @@ function editarEnExcel(id){
 
 // `msItemId` es el nombre viejo, de cuando el único camino era Microsoft.
 function _edItem(d){ return d.edItemId || d.msItemId || ''; }
+
+/* ── Planilla directa: se abre con doble clic y los cambios vuelven solos ──
+   Doble clic en una planilla (con permiso de edición) la sube al taller y la
+   abre en otra pestaña, sin ventana de pasos. Al volver a esta pestaña se
+   mira si la copia cambió (`marca`: md5 en Drive, cTag en OneDrive) y, si
+   cambió, se trae y se guarda como versión nueva. Sólo se miran las copias
+   que subió esta misma persona con este mismo proveedor, y sólo si ya hay
+   permiso vigente: nunca se abre una ventana de Google o Microsoft sin que
+   la persona haya tocado algo. Sin permiso, «Traer cambios ahora» del menú
+   del archivo pide el permiso (con ese clic) y los trae. */
+function _copiaMia(d){
+  return !!(d && _edItem(d) && d.edPor === mail &&
+            (d.edProv || 'microsoft') === (CFG.editor || 'google'));
+}
+function abrirPlanilla(id){
+  var d = docs[id]; if (!d) return;
+  if (!puedeEditar) { bajarDoc(id); return; }
+  var T = _taller(), prov = CFG.editor || 'google';
+  // Ya hay una copia de esta misma versión: se abre esa, sin subir de nuevo.
+  // Lo que se haya editado ahí vuelve igual al regresar.
+  if (_copiaMia(d) && d.edUrl && d.edMarca && d.edVerSis === (d.ver || 1)) {
+    window.open(d.edUrl, '_blank', 'noopener');
+    aviso('Abriendo en ' + T.nombre + '. Al volver, los cambios se guardan solos.');
+    return;
+  }
+  // Con permiso vigente la pestaña se abre YA, dentro del doble clic; si hay
+  // que pedir permiso, esa ventana se lleva el clic y una segunda la
+  // bloquearía el navegador, así que al final se ofrece un botón.
+  var pest = T.listo() ? window.open('', '_blank') : null;
+  if (pest) {
+    try {
+      pest.opener = null;
+      pest.document.title = 'Abriendo…';
+      pest.document.body.innerHTML = '<p style="font:15px sans-serif;padding:24px;color:#45453F">Abriendo ' +
+        esc(d.nombre) + ' en ' + esc(T.nombre) + '…</p>';
+    } catch (e) {}
+  }
+  aviso('Subiendo a ' + T.donde + '…');
+  var item = null;
+  _leerArchivo(id, d).then(function(blob){
+    return T.subir(d.nombre, blob);
+  }).then(function(it){
+    if (!it || !it.id) throw new Error(T.donde + ' no devolvió el archivo subido.');
+    item = it;
+    return T.marca(it.id).catch(function(){ return ''; });
+  }).then(function(m){
+    return db.ref(basePath() + '/docs/' + id).update({
+      edItemId: item.id, edUrl: item.url || '', edProv: prov,
+      edSubido: Date.now(), edPor: mail, edVerSis: d.ver || 1, edMarca: m || ''
+    });
+  }).then(function(){
+    if (!item.url) throw new Error('Se subió, pero no vino el link para abrirlo.');
+    if (pest && !pest.closed) {
+      pest.location.href = item.url;
+      aviso('Al volver a esta pestaña, los cambios se guardan solos como versión nueva.');
+    } else {
+      modal('<h3>La planilla está lista</h3>' +
+        '<div class="sub">' + esc(d.nombre) + '</div>' +
+        '<div style="color:var(--ink2);font-size:13px;line-height:1.6">Se abre en ' + esc(T.nombre) +
+        ', en otra pestaña. Cuando vuelvas acá, los cambios se guardan solos como versión nueva.</div>' +
+        '<div class="pie"><button class="btn" id="pCerrar">Cerrar</button>' +
+        '<button class="btn pri" id="pAbrir">' + esc(T.boton) + '</button></div>');
+      document.getElementById('pCerrar').onclick = cerrarModal;
+      document.getElementById('pAbrir').onclick = function(){
+        window.open(item.url, '_blank', 'noopener'); cerrarModal();
+      };
+    }
+  }).catch(function(e){
+    if (pest && !pest.closed) pest.close();
+    alert('No se pudo abrir la planilla.\n\n' + (e && e.message ? e.message : e));
+  });
+}
+
+// Mira UNA copia y, si cambió, la trae como versión nueva. `forzar` es el
+// «Traer cambios ahora» del menú: trae aunque no haya marca guardada (copias
+// de antes de esta versión) y avisa si no hay nada nuevo. Devuelve el número
+// de versión guardada, o 0 si no hubo cambios.
+function _revisarUna(id, forzar){
+  var d = docs[id]; if (!d || !_edItem(d)) return Promise.resolve(0);
+  var T = _taller(), itemId = _edItem(d), antes = d.edMarca || '';
+  var ref = db.ref(basePath() + '/docs/' + id + '/edMarca');
+  var marca = '';
+  return T.marca(itemId).then(function(m){
+    marca = m || '';
+    if (!marca) return 0;
+    if (marca === antes && antes) return 0;
+    if (!antes && !forzar) return 0;
+    // Se «reserva» la marca nueva antes de bajar: con el sistema abierto en
+    // dos pestañas, sólo una guarda la versión.
+    return ref.transaction(function(cur){
+      return (cur || '') === antes ? marca : undefined;
+    }).then(function(r){
+      if (!r.committed) return 0;
+      return T.bajar(itemId).then(function(blob){
+        return _guardarVersion(id, blob, 'planilla editada');
+      }).then(function(ver){
+        return db.ref(basePath() + '/docs/' + id).update({ edVerSis: ver }).then(function(){ return ver; });
+      }).catch(function(e){
+        // Si no se pudo guardar, se devuelve la marca: la próxima vez se reintenta.
+        return ref.set(antes || null).then(function(){ throw e; });
+      });
+    });
+  });
+}
+var _revisando = false, _ultRev = 0;
+function _revisarCopias(){
+  if (!puedeEditar || _revisando || !docs) return;
+  if (Date.now() - _ultRev < 15000) return;
+  var T = _taller();
+  var ids = Object.keys(docs).filter(function(id){
+    return _copiaMia(docs[id]) && docs[id].edMarca;
+  });
+  if (!ids.length || !T.listo()) return;
+  _revisando = true; _ultRev = Date.now();
+  var hechos = [];
+  ids.reduce(function(p, id){
+    return p.then(function(){
+      var nombre = (docs[id] || {}).nombre || 'planilla';
+      return _revisarUna(id, false).then(function(ver){
+        if (ver) hechos.push(nombre + ' (versión ' + ver + ')');
+      }).catch(function(e){ console.warn('No se pudo revisar la copia de ' + nombre, e); });
+    });
+  }, Promise.resolve()).then(function(){
+    _revisando = false;
+    if (hechos.length) aviso('Se guardaron los cambios de ' + hechos.join(', ') + '. La anterior queda en Versiones.');
+  });
+}
+function traerCambiosAhora(id){
+  var d = docs[id]; if (!d) return;
+  aviso('Buscando cambios…');
+  _revisarUna(id, true).then(function(ver){
+    aviso(ver ? 'Guardado como versión ' + ver + '. La anterior queda en Versiones.'
+              : 'No hay cambios nuevos en la copia de ' + T_nombreDe() + '.');
+  }).catch(function(e){
+    alert('No se pudieron traer los cambios.\n\n' + (e && e.message ? e.message : e));
+  });
+}
+function T_nombreDe(){ return _taller().nombre; }
+document.addEventListener('visibilitychange', function(){
+  if (document.visibilityState === 'visible') _revisarCopias();
+});
+window.addEventListener('focus', function(){ _revisarCopias(); });
 
 function traerDeExcel(id, err){
   var d = docs[id]; if (!d || !_edItem(d)) return;
