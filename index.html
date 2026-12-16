@@ -3906,7 +3906,7 @@
             </div>
             <div id="atajosModulos"></div>
             <button class="btn-logout" onclick="cerrarSesion()">Cerrar sesión</button>
-            <div id="appVersion" style="margin-top:8px;font-size:11px;color:var(--text-3);text-align:center;letter-spacing:.3px;">v605</div>
+            <div id="appVersion" style="margin-top:8px;font-size:11px;color:var(--text-3);text-align:center;letter-spacing:.3px;">v607</div>
         </div>
     </nav>
 
@@ -6371,6 +6371,10 @@
                   <h2 style="margin:0;font-size:18px;">📊 Reportes Contables</h2>
                   <div style="display:flex;gap:8px;align-items:center;margin-left:auto;flex-wrap:wrap;">
                     <button class="btn btn-outline btn-sm" onclick="rptExportar('todo')" title="Exportar los 3 reportes en un solo Excel con 3 hojas">⬇️ Exportar Todo (Excel)</button>
+                    <select id="rptAlcance" onchange="rptCambiarAlcance(this.value)" title="Los impuestos se declaran por CUIT: «Toda la empresa» junta todos los proyectos de la empresa (y de otras empresas cargadas con el mismo CUIT)" style="padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:var(--card);color:var(--text-1);font-size:13px;">
+                      <option value="empresa">Toda la empresa (mismo CUIT)</option>
+                      <option value="proyecto">Solo este proyecto</option>
+                    </select>
                     <select id="rptAnio" onchange="rptActualizar()" style="padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:var(--card);color:var(--text-1);font-size:13px;"></select>
                     <select id="rptMes" onchange="rptActualizar()" style="padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:var(--card);color:var(--text-1);font-size:13px;">
                       <option value="0">Enero</option><option value="1">Febrero</option><option value="2">Marzo</option>
@@ -6385,6 +6389,8 @@
                     </select>
                   </div>
                 </div>
+
+                <div id="rptAlcanceNota" style="font-size:12px;color:var(--text-2);margin:-6px 0 12px;"></div>
 
                 <!-- TARJETAS DE RESUMEN -->
                 <div class="stats-grid" id="rptStats" style="margin-top:4px;margin-bottom:16px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));"></div>
@@ -9136,6 +9142,9 @@
 
             // Chequear (una vez) si el índice de documentos está publicado; si no, avisar.
             setTimeout(function(){ if (typeof _autoAvisarIndiceDocs === 'function') _autoAvisarIndiceDocs(); }, 1500);
+
+            // Los otros proyectos de la misma empresa (mismo CUIT): para el acumulado de Ganancias y los Reportes.
+            if (typeof _cuitSuscribirHermanos === 'function') _cuitSuscribirHermanos();
         }
         // Arrancan cuando llegaron presupuestos + facturas (lo liviano que la pantalla
         // inicial necesita), con un tope de 3 s por si alguno no llega nunca.
@@ -14106,7 +14115,124 @@
         return l.map(function(c){ return /^SUSS/.test(c) ? c : 'Reg.' + c; }).join(' · ');
     }
 
+    // ── La empresa es el CUIT, no el proyecto ─────────────────────────────────────────────────
+    // Ganancias, SUSS e IVA se declaran por CUIT. Una empresa con varios proyectos (Fekomp S.A. con
+    // Kasa 1 y Kasa 2) es UN solo agente de retención: si al mismo proveedor se le paga en el mes
+    // desde Kasa 1 y desde Kasa 2, el mínimo no sujeto y lo ya retenido se cuentan una sola vez,
+    // sumando los dos. Y los libros de IVA y el listado de retenciones del período tienen que salir
+    // con todos los proyectos juntos, que es lo que se presenta.
+    // Grupo = todos los proyectos de la empresa activa + los de cualquier otra empresa cargada con el
+    // MISMO CUIT (11 dígitos). Sin CUIT cargado, el grupo es la empresa activa sola.
+    // Los datos del proyecto activo son los de siempre (en memoria, al día). Los de los otros
+    // proyectos se leen en `_cuitHermanos` con listeners propios (se cortan con desconectarListeners
+    // como todos los demás) y NUNCA se guardan: son sólo para sumar.
+    var _cuitHermanos = {};          // 'empId/proyId' → { empId, empNombre, proyId, proyNombre, datos, facturas, documentos, listo:{} }
+    var _cuitHermanosBase = '';      // base del proyecto activo cuando se suscribieron (para descartar respuestas viejas)
+    function _cuitDig(c) { return String(c || '').replace(/\D/g, ''); }
+    function _cuitDeEmpresa(e) { return _cuitDig(e && e.datos && e.datos.cuit); }
+    // Lista de {empId, empNombre, proyId, proyNombre, activo} que declaran con el CUIT del proyecto activo.
+    function _proyectosMismoCuit() {
+        if (!empresaActual) return [];
+        var emps = (typeof empresas !== 'undefined' && Array.isArray(empresas)) ? empresas : [];
+        var act = emps.find(function(e){ return e && e.id === empresaActual.id; }) || empresaActual;
+        var cuit = _cuitDeEmpresa(act);
+        var out = [], vistos = {};
+        var agregar = function(e, p) {
+            if (!e || !p || !p.id) return;
+            var k = e.id + '/' + p.id;
+            if (vistos[k]) return; vistos[k] = 1;
+            out.push({ empId: e.id, empNombre: e.nombre || e.id, proyId: p.id, proyNombre: p.nombre || p.id,
+                       activo: !!(proyectoActual && e.id === empresaActual.id && p.id === proyectoActual.id) });
+        };
+        (act.proyectos || []).forEach(function(p){ agregar(act, p); });
+        if (cuit.length === 11) emps.forEach(function(e){ if (e && e.id !== act.id && _cuitDeEmpresa(e) === cuit) (e.proyectos || []).forEach(function(p){ agregar(e, p); }); });
+        if (proyectoActual && !out.some(function(x){ return x.activo; })) agregar(act, proyectoActual);
+        return out;
+    }
+    function _cuitHermanosLista() { return Object.keys(_cuitHermanos).map(function(k){ return _cuitHermanos[k]; }); }
+    // ¿Falta que llegue algo de los otros proyectos? (para avisar en el cálculo y en Reportes)
+    function _cuitHermanosPendientes() {
+        return _cuitHermanosLista().filter(function(h){ return !(h.listo.datos && h.listo.facturas); }).map(function(h){ return h.proyNombre; });
+    }
+    // Pasa un snapshot a lista, igual que _colProcesarCarga pero sin migrar ni escribir nada: no es el proyecto activo.
+    function _cuitALista(val) {
+        if (!val || typeof val !== 'object') return [];
+        var arr = [];
+        Object.keys(val).forEach(function(k){
+            var it = val[k];
+            if (!it || typeof it !== 'object') return;
+            if (!it.id) it.id = k;
+            arr.push(it);
+        });
+        return arr;
+    }
+    // Se engancha cuando el proyecto activo ya cargó lo suyo (ver _engancharPesados).
+    function _cuitSuscribirHermanos() {
+        _cuitHermanos = {};
+        if (typeof db === 'undefined' || !db || !empresaActual || !proyectoActual) return;
+        var base = getBasePath();
+        _cuitHermanosBase = base;
+        var otros = _proyectosMismoCuit().filter(function(x){ return !x.activo; });
+        if (!otros.length) return;
+        var repintar = function() {
+            if (typeof _tabActivo !== 'undefined' && _tabActivo === 'Reportes' && typeof rptActualizar === 'function') rptActualizar();
+        };
+        otros.forEach(function(x) {
+            var h = { empId: x.empId, empNombre: x.empNombre, proyId: x.proyId, proyNombre: x.proyNombre,
+                      datos: [], facturas: [], documentos: [], listo: {} };
+            _cuitHermanos[x.empId + '/' + x.proyId] = h;
+            var pbase = 'empresas/' + x.empId + '/proyectos/' + x.proyId;
+            var enganchar = function(nombre, ref, procesar) {
+                ref.on('value', function(snap) {
+                    if (_cuitHermanosBase !== base || _cuitHermanos[x.empId + '/' + x.proyId] !== h) return;
+                    var lista = procesar(snap.val());
+                    lista.forEach(function(it){ it._cuitProy = x.proyNombre; it._cuitProyId = x.empId + '/' + x.proyId; });
+                    h[nombre] = lista;
+                    h.listo[nombre] = true;
+                    repintar();
+                }, function(err) { console.warn('[cuit] no se pudo leer ' + pbase + '/' + nombre + ':', err && err.message); h.listo[nombre] = true; h.error = true; });
+                activeListeners.push({ ref: ref, event: 'value' });
+            };
+            enganchar('datos', db.ref(pbase + '/datos'), function(v){ return _cuitALista(_soloPresupuestos(v)); });
+            enganchar('facturas', db.ref(pbase + '/facturas'), function(v){
+                var l = _cuitALista(v);
+                l.forEach(function(f){ if (typeof _estadoFactDoc === 'function') f.estado = _estadoFactDoc(f); });
+                return l;
+            });
+        });
+        // Los comprobantes X (documentos) viven en el mismo nodo que los PDF: sólo se piden con el índice
+        // publicado (sin índice bajarían todos los archivos de cada proyecto). Sin índice, no se suman.
+        if (typeof _chequearIndiceDocs === 'function') {
+            _chequearIndiceDocs().then(function(res) {
+                if (!res || !res.ok || _cuitHermanosBase !== base) return;
+                _cuitHermanosLista().forEach(function(h) {
+                    var q = db.ref('empresas/' + h.empId + '/proyectos/' + h.proyId + '/documentos').orderByChild('proveedor').startAt('');
+                    q.on('value', function(snap) {
+                        if (_cuitHermanosBase !== base || _cuitHermanos[h.empId + '/' + h.proyId] !== h) return;
+                        var lista = _cuitALista(snap.val()).filter(function(d){ return d.proveedor && !d.contenido; });
+                        lista.forEach(function(it){ it._cuitProy = h.proyNombre; it._cuitProyId = h.empId + '/' + h.proyId; });
+                        h.documentos = lista;
+                        h.listo.documentos = true;
+                    }, function(){});
+                    activeListeners.push({ ref: q, event: 'value' });
+                });
+            }).catch(function(){});
+        }
+    }
+    // Una colección de TODA la empresa: la del proyecto activo más la de los otros proyectos del mismo CUIT.
+    function _cuitColeccion(nombre) {
+        var act = nombre === 'datos' ? datos : nombre === 'facturas' ? facturas : (typeof documentos !== 'undefined' ? documentos : []);
+        var out = (act || []).slice();
+        _cuitHermanosLista().forEach(function(h){ out = out.concat(h[nombre] || []); });
+        return out;
+    }
+    // Nombre del proyecto de un ítem (los del proyecto activo no llevan marca).
+    function _cuitProyDe(it) { return (it && it._cuitProy) || (proyectoActual ? proyectoActual.nombre : ''); }
+
     // ── Acumulado mensual de Ganancias para un proveedor/régimen ──
+    // El agente de retención es la EMPRESA (el CUIT), no el proyecto: suma los pagos del mes al proveedor
+    // en el proyecto activo y en los otros proyectos del mismo CUIT (ver _proyectosMismoCuit). Devuelve
+    // además `otrosProy`: los proyectos de afuera que aportaron algo, para decirlo en la nota.
     // Recorre todos los presupuestos del proveedor y suma:
     //   baseAcum: bases imponibles de pagos A en el mismo mes/año (excluyendo el pago actual si se pasa su índice)
     //   retAcum:  retenciones ya practicadas de ese régimen en el mismo mes/año
@@ -14114,6 +14240,7 @@
         // mesAno: string 'YYYY-MM'
         let baseAcum = 0;
         let retAcum  = 0;
+        const otrosProy = [];
         // Comparación de proveedor tolerante: ignora mayúsculas y espacios de más, para que una
         // diferencia mínima en cómo quedó escrito el nombre entre una factura y otra no haga que
         // el pago anterior "no cuente" y lo tome como primer pago del mes.
@@ -14131,17 +14258,22 @@
                     if (p.fecha.substring(0, 7) !== mesAno) return;
                     if (p.modalidad !== 'A') return;
                     if (excluirPagoId && p.pagoId === excluirPagoId) return;
-                    baseAcum += _baseRegDePago(p, codigoReg);
+                    const b = _baseRegDePago(p, codigoReg);
+                    let r0 = 0;
                     (p.retenciones || []).forEach(r => {
-                        if (r.codigo === codigoReg) retAcum += (r.monto || 0);
+                        if (r.codigo === codigoReg) r0 += (r.monto || 0);
                     });
+                    baseAcum += b; retAcum += r0;
+                    if (item._cuitProy && (b || r0) && otrosProy.indexOf(item._cuitProy) === -1) otrosProy.push(item._cuitProy);
                 });
             });
         };
         _sumar(datos);
         _sumar(facturas);
         _sumar(typeof documentos !== 'undefined' ? documentos : []);
-        return { baseAcum, retAcum };
+        // Los otros proyectos de la misma empresa (mismo CUIT): Kasa 2 cuenta cuando se paga desde Kasa 1.
+        _cuitHermanosLista().forEach(function(h) { _sumar(h.datos); _sumar(h.facturas); _sumar(h.documentos); });
+        return { baseAcum, retAcum, otrosProy };
     }
 
     // ── Calcular retenciones con método acumulado mensual ──
@@ -14178,9 +14310,9 @@
 
         // Helper genérico: calcula retención acumulada menos ya retenido
         function regAcum(codigo, MIN, calcFn, desc, notaExtra) {
-            const { baseAcum, retAcum } = (nombreProv && mesAno)
+            const { baseAcum, retAcum, otrosProy } = (nombreProv && mesAno)
                 ? acumuladoMensual(nombreProv, mesAno, codigo)
-                : { baseAcum: 0, retAcum: 0 };
+                : { baseAcum: 0, retAcum: 0, otrosProy: [] };
             const baseReg = _baseDe(codigo);
             const baseTotalMes = baseAcum + baseReg;
             const retSobreTotal = calcFn(Math.max(baseTotalMes - MIN, 0));
@@ -14188,6 +14320,9 @@
             const notaAcum = baseAcum > 0
                 ? `Acumulado previo del mes: base $${(baseAcum).toLocaleString('es-AR',{minimumFractionDigits:2,maximumFractionDigits:2})} | ya retenido $${(retAcum).toLocaleString('es-AR',{minimumFractionDigits:2,maximumFractionDigits:2})}`
                 : 'Primer pago del mes a este proveedor';
+            const _pend = _cuitHermanosPendientes();
+            const notaCuit = ((otrosProy && otrosProy.length) ? ' (incluye pagos desde ' + otrosProy.join(', ') + ', misma empresa)' : '')
+                + (_pend.length ? '. ⚠ Todavía se están leyendo los pagos de ' + _pend.join(', ') + ': esperá unos segundos y volvé a calcular' : '');
             return {
                 codigo, desc,
                 monto,
@@ -14195,7 +14330,8 @@
                 baseTotalMes,
                 retSobreTotal,
                 retAcum,
-                nota: notaAcum + (notaExtra ? '. ' + notaExtra : '')
+                otrosProy: otrosProy || [],
+                nota: notaAcum + notaCuit + (notaExtra ? '. ' + notaExtra : '')
             };
         }
 
@@ -15502,7 +15638,57 @@
 
     function _fmtM(n) { return '$ ' + (Number(n)||0).toLocaleString('es-AR',{minimumFractionDigits:2,maximumFractionDigits:2}); }
 
+    // ── Alcance de los Reportes: la EMPRESA (todos los proyectos del mismo CUIT) o sólo el proyecto ──
+    // Por defecto la empresa: IVA y retenciones se declaran por CUIT (ver _proyectosMismoCuit). La elección
+    // queda en este dispositivo (localStorage rk_rpt_alcance).
+    function _rptAlcance() {
+        try { return localStorage.getItem('rk_rpt_alcance') === 'proyecto' ? 'proyecto' : 'empresa'; } catch (e) { return 'empresa'; }
+    }
+    function rptCambiarAlcance(v) {
+        try { localStorage.setItem('rk_rpt_alcance', v === 'proyecto' ? 'proyecto' : 'empresa'); } catch (e) {}
+        rptActualizar();
+    }
+    // Presupuestos / facturas que entran en los reportes según el alcance.
+    function _rptCol(nombre) {
+        if (_rptAlcance() === 'proyecto') return ((nombre === 'datos' ? datos : facturas) || []).slice();
+        return _cuitColeccion(nombre);
+    }
+    // ¿El reporte junta más de un proyecto? Entonces cada fila dice de cuál viene.
+    function _rptVariosProy() { return _rptAlcance() === 'empresa' && _cuitHermanosLista().length > 0; }
+    function _rptTagProy(nombreProy) {
+        return _rptVariosProy() && nombreProy ? ' <span style="font-size:10px;color:var(--text-3);white-space:nowrap;">· ' + escHtml(nombreProy) + '</span>' : '';
+    }
+    function _rptProyTxt(nombreProy) { return _rptVariosProy() && nombreProy ? ' · ' + nombreProy : ''; }
+    // Título para los papeles: «Fekomp S.A. — Kasa 1 + Kasa 2» (texto plano, sin escapar).
+    function _rptEmpresaTitulo() {
+        var emp = empresaActual ? empresaActual.nombre : '';
+        if (!_rptVariosProy()) return emp + (proyectoActual && _rptAlcance() === 'proyecto' ? ' — ' + proyectoActual.nombre : '');
+        var l = _proyectosMismoCuit();
+        var empNombres = [];
+        l.forEach(function(x){ if (empNombres.indexOf(x.empNombre) === -1) empNombres.push(x.empNombre); });
+        var act = (typeof empresas !== 'undefined' && empresas || []).find(function(e){ return empresaActual && e.id === empresaActual.id; });
+        var cuit = act && act.datos && act.datos.cuit;
+        return empNombres.join(' / ') + (cuit ? ' (CUIT ' + cuit + ')' : '') + ' — ' + l.map(function(x){ return x.proyNombre; }).join(' + ');
+    }
+    function _rptRenderAlcance() {
+        var sel = document.getElementById('rptAlcance');
+        var nota = document.getElementById('rptAlcanceNota');
+        var l = _proyectosMismoCuit();
+        var hay = l.length > 1;
+        if (sel) { sel.value = _rptAlcance(); sel.style.display = hay ? '' : 'none'; }
+        if (!nota) return;
+        if (!hay) { nota.innerHTML = ''; return; }
+        if (_rptAlcance() === 'proyecto') {
+            nota.innerHTML = 'ℹ️ Mostrando sólo <strong>' + escHtml(proyectoActual ? proyectoActual.nombre : '') + '</strong>. Para lo que se declara (mismo CUIT) elegí «Toda la empresa».';
+            return;
+        }
+        var pend = _cuitHermanosPendientes();
+        nota.innerHTML = '🏢 Todos los proyectos de la empresa juntos (mismo CUIT): <strong>' + l.map(function(x){ return escHtml(x.proyNombre); }).join(' + ') + '</strong>'
+            + (pend.length ? ' · <span style="color:var(--warn);">⏳ todavía se están leyendo ' + pend.map(escHtml).join(', ') + '</span>' : '');
+    }
+
     function rptActualizar() {
+        _rptRenderAlcance();
         var f = rptFiltro();
         rptRenderVentas(f);
         rptRenderCompras(f);
@@ -15567,7 +15753,7 @@
         var body = document.getElementById('rptComprasBody');
         var foot = document.getElementById('rptComprasFoot');
         if (!body) return;
-        var items = (facturas||[]).filter(function(v){ return rptEnPeriodo(v.fecha, f) && v.computaARCA !== false; });
+        var items = _rptCol('facturas').filter(function(v){ return rptEnPeriodo(v.fecha, f) && v.computaARCA !== false; });
         if (!items.length) { body.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--text-3);padding:16px;">Sin facturas en el período</td></tr>'; foot.innerHTML=''; return; }
         var totNeto=0, totIVA=0, totTotal=0, totOtros=0, hayEstimado=false, nIncl=0, nUSD=0;
         body.innerHTML = items.map(function(v) {
@@ -15582,7 +15768,7 @@
             var tagNC = v.esNotaCredito ? ' <span title="Nota de crédito: resta de las compras del período" style="color:#1e8e3e;font-size:10px;font-weight:700;">NC</span>' : '';
             return '<tr style="border-bottom:1px solid var(--border);'+(usd?'opacity:.7;':'')+'"'+(usd?' title="En dólares: no entra en los totales (el libro es en pesos)"':'')+'>' +
                 '<td style="padding:5px 8px;white-space:nowrap;">'+_rptFechaDMY(v.fecha)+'</td>' +
-                '<td style="padding:5px 8px;">'+(v.proveedor||'—')+'</td>' +
+                '<td style="padding:5px 8px;">'+(v.proveedor||'—')+_rptTagProy(_cuitProyDe(v))+'</td>' +
                 '<td style="padding:5px 8px;">'+(v.numero||'—')+tagNC+'</td>' +
                 '<td style="padding:5px 8px;">'+(v.descripcion||'—')+'</td>' +
                 '<td style="padding:5px 8px;text-align:right;">'+fm(d.neto)+'</td>' +
@@ -15642,7 +15828,7 @@
             // factura (una NC total sobre una factura al 10,5 % tiene que neutralizar su IVA, no el de un 21 % estimado).
             var _orig = null;
             if (v.esNotaCredito && v.notaCreditoDe) {
-                var _lst = (v.notaCreditoKind === 'doc') ? documentos : facturas;
+                var _lst = v._cuitProy ? _cuitColeccion(v.notaCreditoKind === 'doc' ? 'documentos' : 'facturas') : ((v.notaCreditoKind === 'doc') ? documentos : facturas);
                 _orig = (_lst || []).find(function(x){ return x && x.id === v.notaCreditoDe; }) || null;
             }
             if (_orig && (_orig.netoGravado||0) > 0 && (_orig.importe||0) > 0 && total > 0) {
@@ -15689,7 +15875,7 @@
         // de cada comprobante cierre—, pero mostrarla partida en el reporte no se corresponde
         // con el papel. Acá se vuelve a juntar por grupo de pago + régimen.
         var porGrupo = {};
-        var agregar = function(fecha, proveedor, cbte, r, montoPago, grupoId) {
+        var agregar = function(fecha, proveedor, cbte, r, montoPago, grupoId, proyecto) {
             if (!r.monto) return;
             if (tipoFiltro && _esRetSUSS(r.codigo) !== (tipoFiltro === 'suss')) return;
             if (grupoId) {
@@ -15704,23 +15890,24 @@
                 }
                 g = { fecha: fecha, proveedor: proveedor||vacio, cbte: cbte||vacio, codigo: r.codigo,
                       desc: r.desc||r.codigo, montoPago: montoPago, retencion: r.monto,
-                      grupoPagoId: grupoId, _cbtes: [cbte || vacio] };
+                      grupoPagoId: grupoId, _cbtes: [cbte || vacio], proyecto: proyecto || '' };
                 porGrupo[k] = g;
                 rows.push(g);
                 return;
             }
-            rows.push({ fecha: fecha, proveedor: proveedor||vacio, cbte: cbte||vacio, codigo: r.codigo, desc: r.desc||r.codigo, montoPago: montoPago, retencion: r.monto });
+            rows.push({ fecha: fecha, proveedor: proveedor||vacio, cbte: cbte||vacio, codigo: r.codigo, desc: r.desc||r.codigo, montoPago: montoPago, retencion: r.monto, proyecto: proyecto || '' });
         };
-        (datos||[]).forEach(function(d) {
+        // Alcance: toda la empresa (mismo CUIT) o sólo el proyecto, según el selector de Reportes.
+        _rptCol('datos').forEach(function(d) {
             (d.pagosHistorial||[]).forEach(function(p) {
                 if (!rptEnPeriodo(p.fecha, f, RPT_CORTE_RET)) return;
-                (p.retenciones||[]).forEach(function(r) { agregar(p.fecha, d.proveedor, d.recibo, r, (p.capital||p.montoPagado||0)+(p.mayores||0), p.grupoPagoId); });
+                (p.retenciones||[]).forEach(function(r) { agregar(p.fecha, d.proveedor, d.recibo, r, (p.capital||p.montoPagado||0)+(p.mayores||0), p.grupoPagoId, _cuitProyDe(d)); });
             });
         });
-        (facturas||[]).forEach(function(fa) {
+        _rptCol('facturas').forEach(function(fa) {
             (fa.pagosHistorial||[]).forEach(function(p) {
                 if (!rptEnPeriodo(p.fecha, f, RPT_CORTE_RET)) return;
-                (p.retenciones||[]).forEach(function(r) { agregar(p.fecha, fa.proveedor, fa.numero, r, p.monto||0, p.grupoPagoId); });
+                (p.retenciones||[]).forEach(function(r) { agregar(p.fecha, fa.proveedor, fa.numero, r, p.monto||0, p.grupoPagoId, _cuitProyDe(fa)); });
             });
         });
         // El prorrateo se guarda redondeado por factura: al volver a sumarlo pueden quedar
@@ -15757,7 +15944,7 @@
                 '<td style="padding:5px 8px;text-align:center;"><input type="checkbox" class="rpt-ret-chk" data-i="'+i+'" onchange="_rptRetActualizarSel()"></td>' +
                 '<td style="padding:5px 8px;white-space:nowrap;">'+_rptFechaDMY(r.fecha)+'</td>' +
                 '<td style="padding:5px 8px;">'+(r.proveedor)+'</td>' +
-                '<td style="padding:5px 8px;">'+(r.cbte)+'</td>' +
+                '<td style="padding:5px 8px;">'+(r.cbte)+_rptTagProy(r.proyecto)+'</td>' +
                 '<td style="padding:5px 8px;font-size:11px;font-weight:600;">'+(r.codigo)+'</td>' +
                 '<td style="padding:5px 8px;">'+(r.desc)+'</td>' +
                 '<td style="padding:5px 8px;text-align:right;">'+_fmtM(r.montoPago)+'</td>' +
@@ -15851,14 +16038,14 @@
         var meses = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
         var quins = ['','— 1ª Quincena','— 2ª Quincena'];
         var periodo = meses[f.mes] + ' ' + f.anio + ' ' + (quins[f.quin]||'');
-        var empresa = empresaActual ? empresaActual.nombre : '';
+        var empresa = _rptEmpresaTitulo();
         var tipoRetSel = _rptTipoRetSel();
         var tipoRetTitulo = tipoRetSel === 'ganancias' ? ' — Solo Ganancias' : tipoRetSel === 'suss' ? ' — Solo SUSS' : '';
         var css = '<style>*{margin:0;padding:0;box-sizing:border-box;}body{font-family:Arial,sans-serif;font-size:12px;color:#111;padding:24px;}h1{font-size:16px;margin-bottom:4px;}h2{font-size:13px;color:#555;margin-bottom:4px;font-weight:400;}h3{font-size:12px;color:#333;margin-bottom:16px;font-weight:600;}table{width:100%;border-collapse:collapse;margin-bottom:16px;}th{background:#f0f0f0;padding:6px 8px;text-align:left;font-size:11px;border-bottom:2px solid #ccc;}td{padding:5px 8px;border-bottom:1px solid #e0e0e0;}tfoot td{font-weight:700;background:#f8f8f8;border-top:2px solid #999;}.r{text-align:right;}.ret{color:#c00;}@media print{button{display:none;}}</style>';
         var gan = 0, suss = 0;
         var filas = sel.map(function(r){
             if (_esRetSUSS(r.codigo)) suss += r.retencion; else gan += r.retencion;
-            return '<tr><td>'+_rptFechaDMY(r.fecha)+'</td><td>'+escHtml(r.proveedor)+'</td><td>'+escHtml(r.cbte)+'</td><td>'+escHtml(r.codigo)+'</td><td>'+escHtml(r.desc)+'</td><td class="r">'+_fmtM(r.montoPago)+'</td><td class="r ret">'+_fmtM(r.retencion)+'</td></tr>';
+            return '<tr><td>'+_rptFechaDMY(r.fecha)+'</td><td>'+escHtml(r.proveedor)+'</td><td>'+escHtml(r.cbte + _rptProyTxt(r.proyecto))+'</td><td>'+escHtml(r.codigo)+'</td><td>'+escHtml(r.desc)+'</td><td class="r">'+_fmtM(r.montoPago)+'</td><td class="r ret">'+_fmtM(r.retencion)+'</td></tr>';
         }).join('');
         var content = '<h1>🏛️ Retenciones seleccionadas'+tipoRetTitulo+'</h1><h2>'+escHtml(empresa)+' — '+periodo+'</h2><h3>'+escHtml(_rptRetDescSeleccion(sel))+'</h3>' +
             '<table><thead><tr><th>Fecha</th><th>Proveedor</th><th>Comprobante</th><th>Régimen</th><th>Descripción</th><th class="r">Monto Pago</th><th class="r">Retención</th></tr></thead><tbody>' +
@@ -15874,7 +16061,7 @@
         var el = document.getElementById('rptStats');
         if (!el) return;
         var ventas = (facturasARCA||[]).filter(function(v){ return rptEnPeriodo(v.fecha.length===8 ? v.fecha.slice(0,4)+'-'+v.fecha.slice(4,6)+'-'+v.fecha.slice(6,8) : v.fecha, f); });
-        var comprasTodas = (facturas||[]).filter(function(v){ return rptEnPeriodo(v.fecha, f) && v.computaARCA !== false; });
+        var comprasTodas = _rptCol('facturas').filter(function(v){ return rptEnPeriodo(v.fecha, f) && v.computaARCA !== false; });
         // Fiscal en pesos: los comprobantes en USD no entran en el crédito fiscal (no hay tipo de cambio por comprobante); se avisa cuántos quedaron afuera.
         var compras = comprasTodas.filter(function(v){ return _monDe(v) !== 'USD'; });
         var nComprasUSD = comprasTodas.length - compras.length;
@@ -15897,8 +16084,8 @@
                 });
             });
         };
-        collectRet(datos, 'fecha', function(d){ return d.pagosHistorial; });
-        collectRet(facturas, 'fecha', function(fa){ return fa.pagosHistorial; });
+        collectRet(_rptCol('datos'), 'fecha', function(d){ return d.pagosHistorial; });
+        collectRet(_rptCol('facturas'), 'fecha', function(fa){ return fa.pagosHistorial; });
         var posLabel = posIVA >= 0 ? 'A pagar (débito > crédito)' : 'A favor (crédito > débito)';
         var posColor = posIVA >= 0 ? 'var(--danger)' : 'var(--success)';
         el.innerHTML =
@@ -15938,7 +16125,7 @@
         var meses = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
         var quins = ['','— 1ª Quincena','— 2ª Quincena'];
         var periodo = meses[f.mes] + ' ' + f.anio + ' ' + (quins[f.quin]||'');
-        var empresa = empresaActual ? empresaActual.nombre : '';
+        var empresa = escHtml(_rptEmpresaTitulo());
         var css = '<style>*{margin:0;padding:0;box-sizing:border-box;}body{font-family:Arial,sans-serif;font-size:12px;color:#111;padding:24px;}h1{font-size:16px;margin-bottom:4px;}h2{font-size:13px;color:#555;margin-bottom:16px;font-weight:400;}table{width:100%;border-collapse:collapse;margin-bottom:24px;}th{background:#f0f0f0;padding:6px 8px;text-align:left;font-size:11px;border-bottom:2px solid #ccc;}td{padding:5px 8px;border-bottom:1px solid #e0e0e0;}tfoot td{font-weight:700;background:#f8f8f8;border-top:2px solid #999;}.r{text-align:right;}.c{text-align:center;}.ret{color:#c00;}.ok{color:#080;}.pend{color:#c60;}@media print{button{display:none;}}</style>';
 
         var content = '';
@@ -15956,7 +16143,7 @@
                     return '<tr><td>'+fecha+'</td><td>'+(_afipTiposNombreRpt[v.tipoComp]||v.tipoComp)+'</td><td>'+String(v.ptoVta||'').padStart(4,'0')+'-'+String(v.nro||'').padStart(8,'0')+'</td><td>'+(v.razon||'—')+'</td><td>'+(v.cuitRecep||'—')+'</td><td class="r">'+_fmtM(neto)+'</td><td class="c">'+alicPct+'%</td><td class="r">'+_fmtM(iva)+'</td><td class="r">'+_fmtM(total)+'</td></tr>';
                 }).join('')+'</tbody><tfoot><tr><td colspan="5">TOTAL ('+items.length+' comprobantes)</td><td class="r">'+_fmtM(totN)+'</td><td></td><td class="r">'+_fmtM(totI)+'</td><td class="r">'+_fmtM(totT)+'</td></tr></tfoot></table>';
         } else if (tipo === 'compras') {
-            var items = (facturas||[]).filter(function(v){ return rptEnPeriodo(v.fecha, f) && v.computaARCA !== false; });
+            var items = _rptCol('facturas').filter(function(v){ return rptEnPeriodo(v.fecha, f) && v.computaARCA !== false; });
             var totN=0,totIV=0,totT=0,totOt=0,hayEst=false,nIncl=0,nUSDp=0;
             content = '<h1>📥 Libro IVA Compras — Facturas de Proveedores</h1><h2>'+empresa+' — '+periodo+'</h2>' +
                 '<table><thead><tr><th>Fecha</th><th>Proveedor</th><th>Nro Factura</th><th>Concepto</th><th class="r">Neto</th><th class="c">IVA%</th><th class="r">IVA $</th><th class="r">Percep. / otros</th><th class="r">Total</th><th class="c">Estado</th></tr></thead><tbody>' +
@@ -15967,7 +16154,7 @@
                     if (usd) nUSDp++; else { nIncl++; totN+=d.neto;totIV+=d.iva;totT+=d.total; totOt+=(d.percep||0)+(d.noGrav||0)+(d.exento||0); }
                     var fm = usd ? function(n){ return _fmtMonto(n,'USD'); } : _fmtM;
                     var est = v.estado==='pagada'?'<span class="ok">Pagada</span>':v.estado==='parcial'?'<span class="pend">Parcial</span>':'<span class="ret">Pendiente</span>';
-                    return '<tr'+(usd?' style="color:#777;"':'')+'><td>'+_rptFechaDMY(v.fecha)+'</td><td>'+(v.proveedor||'—')+'</td><td>'+(v.numero||'—')+(v.esNotaCredito?' (NC)':'')+'</td><td>'+(v.descripcion||'—')+'</td><td class="r">'+fm(d.neto)+'</td><td class="c">'+(d.alicLabel||((d.alicPct||0)+'%'))+(d.estimado?'~':'')+'</td><td class="r">'+fm(d.iva)+'</td><td class="r">'+_rptCeldaOtros(d, fm)+'</td><td class="r">'+fm(d.total)+'</td><td class="c">'+est+'</td></tr>';
+                    return '<tr'+(usd?' style="color:#777;"':'')+'><td>'+_rptFechaDMY(v.fecha)+'</td><td>'+(v.proveedor||'—')+escHtml(_rptProyTxt(_cuitProyDe(v)))+'</td><td>'+(v.numero||'—')+(v.esNotaCredito?' (NC)':'')+'</td><td>'+(v.descripcion||'—')+'</td><td class="r">'+fm(d.neto)+'</td><td class="c">'+(d.alicLabel||((d.alicPct||0)+'%'))+(d.estimado?'~':'')+'</td><td class="r">'+fm(d.iva)+'</td><td class="r">'+_rptCeldaOtros(d, fm)+'</td><td class="r">'+fm(d.total)+'</td><td class="c">'+est+'</td></tr>';
                 }).join('')+'</tbody><tfoot><tr><td colspan="4">TOTAL ('+nIncl+' comprobante'+(nIncl===1?'':'s')+')</td><td class="r">'+_fmtM(totN)+'</td><td></td><td class="r">'+_fmtM(totIV)+'</td><td class="r">'+_fmtM(totOt)+'</td><td class="r">'+_fmtM(totT)+'</td><td></td></tr></tfoot></table>' +
                 (hayEst?'<p style="font-size:11px;color:#777;margin-top:-16px;">~ IVA estimado al 21% en facturas sin neto gravado cargado.</p>':'') +
                 (nUSDp?'<p style="font-size:11px;color:#777;margin-top:-16px;">'+_rptAvisoUSD(nUSDp)+'. Las notas de crédito (NC) restan.</p>':'');
@@ -15978,7 +16165,7 @@
             var totRet=0;
             content = '<h1>🏛️ Retenciones AFIP/ARCA'+tipoRetTitulo+'</h1><h2>'+empresa+' — '+periodo+'</h2>' +
                 '<table><thead><tr><th>Fecha</th><th>Proveedor</th><th>Comprobante</th><th>Régimen</th><th>Descripción</th><th class="r">Monto Pago</th><th class="r">Retención</th></tr></thead><tbody>' +
-                rows.map(function(r){ totRet+=r.retencion; return '<tr><td>'+_rptFechaDMY(r.fecha)+'</td><td>'+r.proveedor+'</td><td>'+r.cbte+'</td><td>'+r.codigo+'</td><td>'+r.desc+'</td><td class="r">'+_fmtM(r.montoPago)+'</td><td class="r ret">'+_fmtM(r.retencion)+'</td></tr>'; }).join('') +
+                rows.map(function(r){ totRet+=r.retencion; return '<tr><td>'+_rptFechaDMY(r.fecha)+'</td><td>'+r.proveedor+'</td><td>'+r.cbte+escHtml(_rptProyTxt(r.proyecto))+'</td><td>'+r.codigo+'</td><td>'+r.desc+'</td><td class="r">'+_fmtM(r.montoPago)+'</td><td class="r ret">'+_fmtM(r.retencion)+'</td></tr>'; }).join('') +
                 '</tbody><tfoot><tr><td colspan="6">TOTAL RETENCIONES ('+rows.length+' registros)</td><td class="r ret">'+_fmtM(totRet)+'</td></tr></tfoot></table>';
         }
 
@@ -16008,7 +16195,7 @@
 
         function _sheetCompras() {
             // Mismo universo que la pantalla del libro: los que no computan para ARCA (Comprobante X, VEP…) no van.
-            var items = (facturas||[]).filter(function(v){ return rptEnPeriodo(v.fecha, f) && v.computaARCA !== false; });
+            var items = _rptCol('facturas').filter(function(v){ return rptEnPeriodo(v.fecha, f) && v.computaARCA !== false; });
             return items.map(function(v) {
                 var d = _rptIvaCompra(v);
                 // Pesos: enteros, como siempre. Dólares: con centavos (redondearlos a entero perdería plata) y la columna Moneda lo dice.
@@ -16019,7 +16206,7 @@
                 var pp = { iibb_caba: 0, iibb_pba: 0, iibb_otra: 0, iva: 0, ganancias: 0, otra: 0 };
                 (d.percDet || []).forEach(function(x) { pp[x.tipo in pp ? x.tipo : 'otra'] += x.monto; });
                 var detOtras = (d.percDet || []).filter(function(x) { return (x.tipo === 'iibb_otra' || x.tipo === 'otra') && x.desc; }).map(function(x) { return _rptPercNombre(x); }).join(', ');
-                return { 'Fecha': _rptFechaDMY(v.fecha), 'Proveedor': v.proveedor||'', 'Nro Factura': v.numero||'',
+                return { 'Fecha': _rptFechaDMY(v.fecha), 'Proyecto': _cuitProyDe(v), 'Proveedor': v.proveedor||'', 'Nro Factura': v.numero||'',
                          'Concepto': v.descripcion||'', 'Neto Gravado': rd(d.neto),
                          'IVA %': (d.alicLabel && d.alicLabel.indexOf('/') !== -1) ? d.alicLabel : d.alicPct, 'IVA $': rd(d.iva),
                          'No gravado': rd2(d.noGrav || 0), 'Exento': rd2(d.exento || 0),
@@ -16035,7 +16222,7 @@
         function _sheetRetenciones() {
             var rows = _rptFilasRetenciones(f, _rptTipoRetSel(), '');
             return rows.map(function(r) {
-                return { 'Fecha': _rptFechaDMY(r.fecha), 'Proveedor': r.proveedor, 'Comprobante': r.cbte,
+                return { 'Fecha': _rptFechaDMY(r.fecha), 'Proyecto': r.proyecto || '', 'Proveedor': r.proveedor, 'Comprobante': r.cbte,
                          'Régimen': r.codigo, 'Descripción': r.desc,
                          'Monto Pago': r.montoPago, 'Retención': r.retencion };
             });
@@ -16122,7 +16309,8 @@
         // Se suman base, retención e importe de los comprobantes; el registro queda apuntado
         // al primer comprobante del grupo (es el que encabeza el certificado emitido).
         var porGrupoSic = {};
-        (facturas || []).forEach(function(fa) {
+        // Un archivo por CUIT: con «Toda la empresa» entran las facturas de todos los proyectos.
+        _rptCol('facturas').forEach(function(fa) {
             (fa.pagosHistorial || []).forEach(function(p) {
                 if (!rptEnPeriodo(p.fecha, f, RPT_CORTE_RET)) return;
                 (p.retenciones || []).forEach(function(r) {
@@ -18005,7 +18193,7 @@
     // APP_VER es literal: dice qué index.html tenés cargado AHORA (no lo que hay en el servidor).
     // Al arrancar se compara contra el CACHE de sw.js pedido sin caché; si el servidor tiene una
     // versión más nueva, el pie del menú lo avisa en rojo. Bumpear junto con sw.js.
-    var APP_VER = 'v605';
+    var APP_VER = 'v607';
     function _verChequear() {
         var el = document.getElementById('appVersion');
         if (!el) return;
