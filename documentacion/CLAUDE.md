@@ -159,3 +159,8 @@ no con `confirm()`: si el navegador bloqueó los diálogos de la página,
 carpeta SIN documentos se borra de una vez con sus subcarpetas vacías (una sola
 escritura `update` con nulls); con documentos adentro sigue sin borrarse.
 Si la base tarda más de 8 s, se avisa.
+
+### Lectura de carpetas soltadas con avance (v14)
+- `_soltar` muestra la caja de progreso mientras recorre lo soltado, con la cuenta de archivos y carpetas leídos (se repinta cada 250 ms como mucho). Una carpeta grande tarda y antes parecía trabada.
+- `_leyendo` evita que un segundo drop arranque mientras se lee el primero.
+- Si la lectura falla, se cierra la caja y se avisa el error (antes quedaba en silencio).
