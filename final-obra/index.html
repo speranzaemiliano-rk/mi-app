@@ -3590,6 +3590,7 @@
         datos.obra = v; guardarLocal(); pintarCabecera();
       }, marcarError);
       nube.estado = "ok"; nube.motivo = ""; pintarNube();
+      ordenarFotosLocales();
     }).catch(marcarError);
   }
 
@@ -3871,14 +3872,57 @@
 
   function claveFoto(fid){ return CLAVE + "_foto_" + fid; }
 
+  /* Las fotos pesan mucho y la memoria del navegador (unos 10 MB) la comparte
+     TODO el sistema en este sitio: la Caja Diaria, Documentación, etc. Con
+     diez fotos guardadas acá la Caja dejó de poder guardar. Por eso la copia
+     en el equipo es sólo para una foto que todavía no llegó a la nube (sacada
+     sin señal): apenas la nube la confirma, se borra del equipo. */
+  function borrarLocal(k){
+    if (typeof window.storage !== "undefined" && window.storage && window.storage.delete) {
+      return window.storage.delete(k).catch(function(){});
+    }
+    try { localStorage.removeItem(k); } catch(e){}
+    delete memoria[k];
+    return Promise.resolve();
+  }
+  function subirBytesFoto(fid, dataUrl){
+    if (!nube.ref) return;                       // sin nube: queda en el equipo y sube al conectar
+    nube.ref.child("fotosData/" + fid).set({ d: dataUrl })
+      .then(function(){ borrarLocal(claveFoto(fid)); })
+      .catch(marcarError);
+  }
+  // Al conectar: lo que quedó guardado en el equipo se sube si falta en la nube
+  // y después se borra del equipo (también limpia las copias que dejaban las
+  // versiones anteriores cada vez que se abría una foto).
+  function ordenarFotosLocales(){
+    if (!nube.ref) return;
+    var pref = claveFoto(""), ids = [];
+    try {
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (k && k.indexOf(pref) === 0) ids.push(k.slice(pref.length));
+      }
+    } catch(e){ return; }
+    ids.forEach(function(fid){
+      var local; try { local = localStorage.getItem(claveFoto(fid)); } catch(e){ return; }
+      if (!local) { borrarLocal(claveFoto(fid)); return; }      // restos de fotos borradas
+      var f = datos.fotos[fid];
+      if (f && f.del) { borrarLocal(claveFoto(fid)); return; }
+      nube.ref.child("fotosData/" + fid + "/d").once("value").then(function(sn){
+        if (sn.exists() && String(sn.val() || "")) { borrarLocal(claveFoto(fid)); return; }
+        subirBytesFoto(fid, local);
+      }).catch(function(){});
+    });
+  }
+
   function guardarFoto(ficha, dataUrl, cuando){
     var fid = "f_" + uid();
     datos.fotos[fid] = { item: ficha.item || "", ent: ficha.ent || "", rubro: ficha.rubro || "",
                          nota: ficha.nota || "", mime: "image/jpeg", por: (nube.usuario || ""), m: 0 };
     fotosCache[fid] = dataUrl;
-    escribir(claveFoto(fid), dataUrl);            // queda en el equipo, aunque no haya señal
+    escribir(claveFoto(fid), dataUrl);            // queda en el equipo hasta que la nube la tenga
     subir("fotos", fid, datos.fotos[fid]);        // la ficha viaja con el resto
-    if (nube.ref) nube.ref.child("fotosData/" + fid).set({ d: dataUrl }).catch(marcarError);
+    subirBytesFoto(fid, dataUrl);
     if (cuando) cuando(fid);
   }
 
@@ -3889,7 +3933,7 @@
       if (!nube.ref) return cb(null);
       nube.ref.child("fotosData/" + fid).once("value").then(function(sn){
         var v = sn.val(), d = v && v.d ? String(v.d) : "";
-        if (d) { fotosCache[fid] = d; escribir(claveFoto(fid), d); }
+        if (d) fotosCache[fid] = d;     // sólo en memoria: guardarla en el equipo llenaba la memoria del navegador, que comparte todo el sistema
         cb(d || null);
       }).catch(function(){ cb(null); });
     });
@@ -3913,7 +3957,7 @@
     fotosCache[CARA] = dataUrl;
     escribir(claveFoto(CARA), dataUrl);
     subir("fotos", CARA, datos.fotos[CARA]);
-    if (nube.ref) nube.ref.child("fotosData/" + CARA).set({ d: dataUrl }).catch(marcarError);
+    subirBytesFoto(CARA, dataUrl);
     pintarCara();
   }
 
@@ -3934,7 +3978,7 @@
     subir("fotos", fid, f);
     if (nube.ref) nube.ref.child("fotosData/" + fid).remove().catch(function(){});
     delete fotosCache[fid];
-    escribir(claveFoto(fid), "");
+    borrarLocal(claveFoto(fid));
   }
 
   // Pinta las miniaturas de a una, a medida que llega cada foto.
