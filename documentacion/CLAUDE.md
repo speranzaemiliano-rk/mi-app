@@ -151,3 +151,11 @@ sistema. Nunca `db.ref('empresas').once(...)`: ese nodo pesa cientos de MB, se
 bajaba entero en cada apertura y, mientras duraba, trababa toda escritura de la
 página (crear carpetas, subir, borrar) porque la base usa una sola conexión.
 Si el REST falla por algo que no es permiso, se cae a la lectura vieja.
+
+### Borrar sin confirm() (v13)
+Borrar carpeta y borrar documento preguntan con `preguntar()` (modal propio),
+no con `confirm()`: si el navegador bloqueó los diálogos de la página,
+`confirm()` devuelve false sin mostrar nada y borrar «no hacía nada». Una
+carpeta SIN documentos se borra de una vez con sus subcarpetas vacías (una sola
+escritura `update` con nulls); con documentos adentro sigue sin borrarse.
+Si la base tarda más de 8 s, se avisa.
