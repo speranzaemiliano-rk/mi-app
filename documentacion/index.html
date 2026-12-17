@@ -525,9 +525,54 @@ function bloquear(tit, txt, accionHTML){
   });
 })();
 
+// Lee SÓLO los nombres de empresas y proyectos, por REST con `shallow`.
+// Nunca `db.ref('empresas').once(...)`: ese nodo tiene todo el sistema (pagos,
+// adjuntos, presupuestos) y pesa cientos de MB. Bajarlo entero al abrir la
+// pantalla gastaba la cuota de descargas y, mientras duraba, trababa toda
+// escritura de esta página (crear carpetas, subir, borrar), porque la base
+// usa una sola conexión. Es el mismo criterio que _leerEmpresasLiviano del sistema.
+function _leerRest(ruta, shallow){
+  var url = String((CFG.firebase && CFG.firebase.databaseURL) || '').replace(/\/+$/, '');
+  if (!url || !auth || !auth.currentUser || typeof fetch !== 'function') return Promise.reject(new Error('sin-rest'));
+  return Promise.resolve().then(function(){ return auth.currentUser.getIdToken(); }).then(function(tok){
+    var camino = ruta.split('/').map(encodeURIComponent).join('/');
+    return fetch(url + '/' + camino + '.json?auth=' + encodeURIComponent(tok) + (shallow ? '&shallow=true' : ''));
+  }).then(function(r){
+    if (!r.ok) { var e = new Error('HTTP ' + r.status + ' en ' + ruta); if (r.status === 401 || r.status === 403) e.code = 'PERMISSION_DENIED'; throw e; }
+    return r.json();
+  });
+}
+function _leerObrasLiviano(){
+  return _leerRest('empresas', true).then(function(ids){
+    var eids = Object.keys(ids || {}).sort();
+    return Promise.all(eids.map(function(eid){
+      var base = 'empresas/' + eid;
+      return Promise.all([_leerRest(base + '/nombre'), _leerRest(base + '/proyectos', true)]).then(function(m){
+        var pids = Object.keys(m[1] || {}).sort();
+        return Promise.all(pids.map(function(pid){ return _leerRest(base + '/proyectos/' + pid + '/nombre'); }))
+          .then(function(noms){
+            var ps = {};
+            pids.forEach(function(pid, i){ ps[pid] = { nombre: noms[i] }; });
+            return [eid, { nombre: m[0], proyectos: ps }];
+          });
+      });
+    }));
+  }).then(function(pares){
+    var v = {}; pares.forEach(function(x){ v[x[0]] = x[1]; }); return v;
+  });
+}
+// Si el REST no anda (sin red al REST, navegador viejo), se lee como antes.
+function _leerObras(){
+  return _leerObrasLiviano().catch(function(e){
+    if (e && e.code === 'PERMISSION_DENIED') throw e;
+    console.warn('Lectura liviana de obras falló, se lee el nodo entero:', e && e.message);
+    return db.ref('empresas').once('value').then(function(s){ return s.val(); });
+  });
+}
+
 function cargarEmpresas(){
-  db.ref('empresas').once('value').then(function(s){
-    var v = s.val() || {};
+  _leerObras().then(function(v){
+    v = v || {};
     empresas = Object.keys(v).map(function(eid){
       var e = v[eid] || {}, ps = e.proyectos || {};
       return {
@@ -2322,7 +2367,7 @@ function diagnostico(){
   linea(!!uid, 'Sesión abierta', mail || 'sin sesión');
   linea(!!rol, 'Rol en el sistema', rol ? ('es «' + rol + '»' + (puedeEditar ? ', puede escribir' : ', SÓLO LECTURA: un lector no sube archivos')) : 'sin rol — pedí que te habiliten en Config → Usuarios');
 
-  db.ref('empresas').once('value').then(function(){
+  _leerObrasLiviano().then(function(){
     linea(true, 'Leer las obras (nodo empresas)', 'bien');
   }).catch(function(e){
     linea(false, 'Leer las obras (nodo empresas)', _esPermiso(e) ? 'permiso denegado' : String(e));
