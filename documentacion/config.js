@@ -50,6 +50,9 @@ window.DOCU_CONFIG = {
   // que cada archivo que entra acá hace crecer la base de datos. Subirlo mucho
   // es posible pero se paga en tamaño y en tiempo de carga.
   maxMB: 20,
+  // Tope por archivo cuando se guarda en Firebase Storage (no pesa en la base).
+  // Tiene que coincidir con el de storage.rules.
+  maxMBStorage: 100,
   // Etiquetas sugeridas al subir. Son libres: se puede escribir cualquier otra.
   etiquetas: ['Escritura', 'Posesión', 'Fondos', 'Contable', 'Plano', 'Reglamento',
               'Boleto', 'Impuestos', 'Seguro', 'Contrato', 'Acta', 'Otro'],

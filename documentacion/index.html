@@ -383,8 +383,12 @@ tr.it2.dropin td{background:var(--accPale)!important}
    ══════════════════════════════════════════════════════════════════════ */
 
 var CFG = window.DOCU_CONFIG || {};
-var MAX_MB     = CFG.maxMB || 20;
-var MAX_BYTES  = MAX_MB * 1024 * 1024;
+var MAX_MB     = CFG.maxMB || 20;          // tope si el archivo va a la base
+var MAX_MB_STO = CFG.maxMBStorage || 100;  // tope si va a Storage
+// El tope depende de adónde va el archivo: a la base entra poco (base64);
+// a Storage entra bastante más (las reglas de Storage aceptan hasta 100 MB).
+function _topeMB(){ return _usaStorage ? MAX_MB_STO : MAX_MB; }
+function _topeBytes(){ return _topeMB() * 1024 * 1024; }
 var PEDAZO     = 512 * 1024;          // tamaño de cada pedazo de base64
 var ETIQUETAS  = CFG.etiquetas || [];
 
@@ -508,8 +512,10 @@ function bloquear(tit, txt, accionHTML){
       db.ref('global/config/googleClientId').once('value')
         .then(function(g){ _gClientId = (g.val() || '').trim(); })
         .catch(function(){});
-      db.ref('global/config/docuStorage').on('value', function(g){ _usaStorage = g.val() === true && !!sto; },
-        function(){ _usaStorage = false; });
+      db.ref('global/config/docuStorage').on('value', function(g){
+        _usaStorage = g.val() === true && !!sto;
+        if (g.val() === null) _prenderStorageSolo();
+      }, function(){ _usaStorage = false; });
       cargarEmpresas();
     }).catch(function(){
       bloquear('No se pudo leer tu permiso',
@@ -1657,8 +1663,8 @@ function prepararSubida(lista, rutasCarpetas, destino, basura, errores){
     if (!f.size) { salteados.push({ nombre: donde, motivo: 'está vacío (0 bytes)' }); return; }
     // Las fotos pueden pasar el tope y quedar abajo al achicarse: ésas se
     // prueban igual. Un PDF o un Excel no se achica, así que ni se intenta.
-    if (f.size > MAX_BYTES && !/^image\//.test(f.type || '')) {
-      salteados.push({ nombre: donde, motivo: 'pesa ' + peso(f.size) + ' y el tope es ' + MAX_MB + ' MB' });
+    if (f.size > _topeBytes() && !/^image\//.test(f.type || '')) {
+      salteados.push({ nombre: donde, motivo: 'pesa ' + peso(f.size) + ' y el tope es ' + _topeMB() + ' MB' });
       return;
     }
     var yaCarp = _carpetaExistente(destino, x.ruta);
@@ -1858,8 +1864,8 @@ function _achicarImagen(file){
 // carpeta mientras sube, los archivos siguen yendo adonde los soltó.
 function subirUno(file, onProgreso, carpetaId){
   return _achicarImagen(file).then(function(f){
-    if (f.size > MAX_BYTES) {
-      throw new Error('pesa ' + peso(f.size) + ' y el tope es ' + MAX_MB + ' MB');
+    if (f.size > _topeBytes()) {
+      throw new Error('pesa ' + peso(f.size) + ' y el tope es ' + _topeMB() + ' MB');
     }
     var id = db.ref(basePath() + '/docs').push().key;
     // Primero el contenido (en Storage, o en la base de a un pedazo: así se ve
@@ -2198,6 +2204,20 @@ function panelArchivos(){
             (r.pendientes ? '\nQuedan ' + r.pendientes + ' sin copia en Storage: no se tocaron.' : ''), false);
     }).catch(function(e){ decir('Se cortó: ' + e.message, true); });
   };
+}
+// Mientras nadie eligió (docuStorage sin valor), cuando entra un admin se
+// prueba Storage una vez: si sube, lee y borra bien, queda prendido solo. Si
+// el bucket, las reglas o el CORS todavía no están, la prueba falla callada y
+// todo sigue yendo a la base. «Volver a la base» deja `false` y esto no corre más.
+var _autoStoProbado = false;
+function _prenderStorageSolo(){
+  if (_autoStoProbado || !sto || ['superadmin','admin'].indexOf(rol) < 0) return;
+  _autoStoProbado = true;
+  probarStorage().then(function(){
+    return db.ref('global/config/docuStorage').transaction(function(v){ return v === null ? true : undefined; });
+  }).then(function(r){
+    if (r && r.committed) aviso('Storage quedó prendido: los archivos nuevos van a Firebase Storage.');
+  }).catch(function(){});
 }
 function probarStorage(){
   if (!sto) return Promise.reject(new Error('falta la librería de Storage.'));
