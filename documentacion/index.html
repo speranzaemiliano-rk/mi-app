@@ -1423,21 +1423,30 @@ function _esBasura(nombre){
 // Recorre lo soltado. Devuelve { archivos: [{file, ruta}], carpetas: [ruta],
 // errores: [{nombre, motivo}], basura: n }. `ruta` es la lista de nombres de
 // carpeta desde el destino: [] = directo en el destino.
-function _recorrer(entradas){
+function _recorrer(entradas, alAvanzar){
   var r = { archivos: [], carpetas: [], errores: [], basura: 0 };
+  var ultimo = 0;
+  function avance(){
+    if (!alAvanzar) return;
+    var ahora = Date.now();
+    if (ahora - ultimo < 250) return;     // no repintar en cada archivo
+    ultimo = ahora;
+    alAvanzar(r.archivos.length, r.carpetas.length);
+  }
   function uno(en, ruta){
     if (en._archivo) { r.archivos.push({ file: en._archivo, ruta: ruta }); return Promise.resolve(); }
     if (_esBasura(en.name || '')) { r.basura++; return Promise.resolve(); }
     var donde = ruta.concat([en.name]).join(' / ');
     if (en.isFile) {
       return new Promise(function(res){
-        en.file(function(f){ r.archivos.push({ file: f, ruta: ruta }); res(); },
+        en.file(function(f){ r.archivos.push({ file: f, ruta: ruta }); avance(); res(); },
                 function(){ r.errores.push({ nombre: donde, motivo: 'no se pudo leer' }); res(); });
       });
     }
     if (en.isDirectory) {
       var sub = ruta.concat([en.name]);
       r.carpetas.push(sub);
+      avance();
       return _leerCarpeta(en).then(function(hijos){
         return hijos.reduce(function(p, h){ return p.then(function(){ return uno(h, sub); }); }, Promise.resolve());
       }, function(){ r.errores.push({ nombre: donde, motivo: 'no se pudo leer la carpeta' }); });
@@ -1448,15 +1457,28 @@ function _recorrer(entradas){
     .then(function(){ return r; });
 }
 
-var _subiendo = false;
+var _subiendo = false, _leyendo = false;
 function _soltar(dt, destino){
   if (!puedeEditar) { aviso('Tu rol no puede subir archivos.'); return; }
   if (_subiendo) { aviso('Esperá a que termine la subida que está en curso.'); return; }
+  if (_leyendo) { aviso('Todavía estoy leyendo lo que soltaste antes.'); return; }
   var entradas = _entradasDelDrop(dt);          // sincrónico, dentro del drop
   if (!entradas.length) return;
-  aviso('Leyendo lo que soltaste…');
-  _recorrer(entradas).then(function(r){
+  // Una carpeta grande tarda en leerse: se muestra cuánto va, para que no
+  // parezca trabado (v14).
+  _leyendo = true;
+  mostrarProgreso('Leyendo lo que soltaste…', 0, 'Contando archivos…');
+  _recorrer(entradas, function(nArch, nCarp){
+    mostrarProgreso('Leyendo lo que soltaste…', 0,
+      nArch + (nArch === 1 ? ' archivo' : ' archivos') + ' en ' +
+      nCarp + (nCarp === 1 ? ' carpeta' : ' carpetas') + ' hasta ahora');
+  }).then(function(r){
+    _leyendo = false; cerrarProgreso();
     prepararSubida(r.archivos, r.carpetas, destino, r.basura, r.errores);
+  }).catch(function(e){
+    _leyendo = false; cerrarProgreso();
+    aviso('No pude leer lo que soltaste: ' + ((e && e.message) || e));
+    try { console.error(e); } catch(_){}
   });
 }
 
