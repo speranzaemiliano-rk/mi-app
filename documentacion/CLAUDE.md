@@ -164,3 +164,9 @@ Si la base tarda más de 8 s, se avisa.
 - `_soltar` muestra la caja de progreso mientras recorre lo soltado, con la cuenta de archivos y carpetas leídos (se repinta cada 250 ms como mucho). Una carpeta grande tarda y antes parecía trabada.
 - `_leyendo` evita que un segundo drop arranque mientras se lee el primero.
 - Si la lectura falla, se cierra la caja y se avisa el error (antes quedaba en silencio).
+
+### Carpetas por tandas e índice (v15)
+- `_indice()` arma una vez hijas por madre, nombre→id, documentos por carpeta y totales; se rehace cuando cambian `carpetas` o `docs` (o con `_idxSucio`). `hijasDe`, `cuentaEn`, `_hijaLlamada` y `_yaEsta` lo usan. Antes cada pintada era cuadrática y con ~1500 carpetas crear cada una tardaba segundos.
+- Los listeners de la base pintan con `_pintarPronto()` (30 ms, o 1,5 s durante una subida). `pintar()` directo sigue pintando al instante.
+- `_asegurarCarpetas` arma los ids localmente (completa las madres que falten) y escribe de a 300 con un `update`, con avance «Creando carpetas… X de N».
+- Prueba: t8.cjs (2191 carpetas, re-soltar no duplica, 40 archivos en sus hojas).

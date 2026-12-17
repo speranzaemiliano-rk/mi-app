@@ -641,8 +641,8 @@ function engancharProyecto(){
   _refDocs = db.ref(basePath() + '/docs');
   // Se escucha SÓLO el índice. El contenido de los archivos cuelga de otra
   // rama (documentacion/archivos) justamente para que no viaje con esto.
-  _refCarp.on('value', function(s){ carpetas = s.val() || {}; pintar(); });
-  _refDocs.on('value', function(s){ docs = s.val() || {}; pintar(); });
+  _refCarp.on('value', function(s){ carpetas = s.val() || {}; _pintarPronto(); });
+  _refDocs.on('value', function(s){ docs = s.val() || {}; _pintarPronto(); });
 }
 
 /* ── Ventana tipo Finder ────────────────────────────────────────────────
@@ -708,18 +708,46 @@ function colorEti(nombre){
 }
 
 /* ── Árbol de carpetas ─────────────────────────────────────────────── */
+// Índice de carpetas y documentos (v15). Antes cada pintada recorría todas
+// las carpetas por cada carpeta (y todos los documentos por cada una): con
+// miles de carpetas, cada carpeta nueva tardaba segundos en pintarse y una
+// subida grande quedaba en «Creando carpetas…» casi sin avanzar. Se arma una
+// vez y se rehace sólo cuando cambian `carpetas` o `docs`.
+var _idx = null, _idxSucio = false;
+function _indice(){
+  if (_idx && !_idxSucio && _idx.c === carpetas && _idx.d === docs) return _idx;
+  var hijas = {}, porNombre = {}, directos = {}, enDocs = {};
+  Object.keys(carpetas).forEach(function(id){
+    var c = carpetas[id] || {}, p = c.padre || '';
+    (hijas[p] = hijas[p] || []).push({ id: id, nombre: c.nombre || '(sin nombre)', padre: p });
+    var k = p + '|' + norm(c.nombre);
+    if (!porNombre[k]) porNombre[k] = id;
+  });
+  Object.keys(hijas).forEach(function(p){
+    hijas[p].forEach(function(h){ h._n = norm(h.nombre); });
+    hijas[p].sort(function(a, b){ return a._n < b._n ? -1 : 1; });
+  });
+  Object.keys(docs).forEach(function(id){
+    var d = docs[id] || {}, cp = d.carpeta || '';
+    directos[cp] = (directos[cp] || 0) + 1;
+    var k = cp + '|' + d.nombre;
+    (enDocs[k] = enDocs[k] || []).push(d);
+  });
+  _idx = { c: carpetas, d: docs, hijas: hijas, porNombre: porNombre, directos: directos, enDocs: enDocs, totales: {} };
+  _idxSucio = false;
+  return _idx;
+}
 function hijasDe(padre){
-  return Object.keys(carpetas)
-    .filter(function(id){ return (carpetas[id].padre || '') === (padre || ''); })
-    .map(function(id){ var c = carpetas[id]; return { id: id, nombre: c.nombre || '(sin nombre)', padre: c.padre || '' }; })
-    .sort(function(a, b){ return norm(a.nombre) < norm(b.nombre) ? -1 : 1; });
+  return ((_indice().hijas[padre || '']) || []).map(function(h){ return { id: h.id, nombre: h.nombre, padre: h.padre }; });
 }
 function cuentaEn(carpId){
   // Cuenta los documentos de la carpeta y de todo lo que cuelga de ella, para
   // que una carpeta madre no aparezca vacía cuando todo está en sus hijas.
-  var n = 0, id;
-  for (id in docs) if ((docs[id].carpeta || '') === (carpId || '')) n++;
-  hijasDe(carpId).forEach(function(h){ n += cuentaEn(h.id); });
+  var ix = _indice(), k = carpId || '';
+  if (ix.totales[k] !== undefined) return ix.totales[k];
+  var n = ix.directos[k] || 0;
+  ((ix.hijas[k]) || []).forEach(function(h){ n += cuentaEn(h.id); });
+  ix.totales[k] = n;
   return n;
 }
 function rutaDe(carpId){
@@ -986,7 +1014,17 @@ function pintarLista(){
     });
   }
 }
-function pintar(){ pintarArbol(); pintarEtiquetas(); pintarBarra(); pintarRuta(); pintarLista(); }
+function pintar(){
+  if (_pintarT) { clearTimeout(_pintarT); _pintarT = null; }
+  pintarArbol(); pintarEtiquetas(); pintarBarra(); pintarRuta(); pintarLista();
+}
+// Los cambios de la base se pintan juntos: durante una subida llega un aviso
+// por cada carpeta o documento, y pintar cada uno trababa la página (v15).
+var _pintarT = null;
+function _pintarPronto(){
+  if (_pintarT) return;
+  _pintarT = setTimeout(function(){ _pintarT = null; pintar(); }, _subiendo ? 1500 : 30);
+}
 
 /* ── Seleccionar y abrir ── */
 function _itemDe(el){
@@ -1724,22 +1762,14 @@ function moverDoc(id, dest){
 // Carpeta hija de `padre` con ese nombre, si ya existe (sin distinguir
 // mayúsculas ni tildes).
 function _hijaLlamada(padre, nombre){
-  var n = norm(nombre);
-  for (var id in carpetas) {
-    var c = carpetas[id] || {};
-    if ((c.padre || '') === (padre || '') && norm(c.nombre) === n) return id;
-  }
-  return '';
+  return _indice().porNombre[(padre || '') + '|' + norm(nombre)] || '';
 }
 // Documento que ya está en esa carpeta con el mismo nombre y peso: es el
 // mismo archivo. `tamOrig` cubre las fotos que se achicaron al subirlas.
 function _yaEsta(carpId, file){
-  for (var id in docs) {
-    var d = docs[id] || {};
-    if ((d.carpeta || '') !== (carpId || '')) continue;
-    if (d.nombre === file.name && (d.tam === file.size || d.tamOrig === file.size)) return true;
-  }
-  return false;
+  return ((_indice().enDocs[(carpId || '') + '|' + file.name]) || []).some(function(d){
+    return d.tam === file.size || d.tamOrig === file.size;
+  });
 }
 // Las carpetas de la ruta que ya existen en el destino (para saber dónde
 // buscar repetidos y para avisar que se suma adentro de una que estaba).
@@ -1833,26 +1863,51 @@ function _listaSalteados(salteados, titulo){
 
 // Crea las carpetas que falten (en orden: madres antes que hijas) y devuelve
 // un mapa 'A/B' → id. Reusa las que ya existen con el mismo nombre.
-function _asegurarCarpetas(rutas, destino){
-  var mapa = {}, creadas = 0;
-  var orden = rutas.slice().sort(function(a, b){ return a.length - b.length; });
-  return orden.reduce(function(p, ruta){
-    return p.then(function(){
-      var clave = ruta.join('/');
-      if (mapa[clave] !== undefined) return;
-      var padre = ruta.length > 1 ? mapa[ruta.slice(0, -1).join('/')] : (destino || '');
-      var ya = _hijaLlamada(padre, ruta[ruta.length - 1]);
-      if (ya) { mapa[clave] = ya; return; }
-      var ref = db.ref(basePath() + '/carpetas').push();
-      var dato = { nombre: ruta[ruta.length - 1], padre: padre || '', creado: Date.now(), por: uid, porMail: mail };
-      return ref.set(dato).then(function(){
-        // Se anota ya en el índice local: el listener de la base puede tardar
-        // y la próxima carpeta hija tiene que encontrar a su madre.
-        carpetas[ref.key] = dato;
-        mapa[clave] = ref.key; creadas++;
+function _asegurarCarpetas(rutas, destino, alAvanzar){
+  // v15: los ids se arman acá y se escriben de a tandas con un solo update.
+  // Antes se esperaba la base carpeta por carpeta; con mil carpetas eran
+  // mil viajes de ida y vuelta.
+  var mapa = {}, nuevas = {}, ids = [];
+  var porNombre = Object.assign({}, _indice().porNombre);
+  var refCarp = db.ref(basePath() + '/carpetas');
+  // Cada madre tiene que estar en la lista, aunque no la hayan pasado.
+  var todas = [], vistas = {};
+  rutas.forEach(function(r){
+    for (var k = 1; k <= r.length; k++) {
+      var sub = r.slice(0, k), cl = sub.join('/');
+      if (!vistas[cl]) { vistas[cl] = 1; todas.push(sub); }
+    }
+  });
+  var orden = todas.sort(function(a, b){ return a.length - b.length; });
+  orden.forEach(function(ruta){
+    var clave = ruta.join('/');
+    if (mapa[clave] !== undefined) return;
+    var padre = ruta.length > 1 ? mapa[ruta.slice(0, -1).join('/')] : (destino || '');
+    var nombre = ruta[ruta.length - 1], k = (padre || '') + '|' + norm(nombre);
+    if (porNombre[k]) { mapa[clave] = porNombre[k]; return; }
+    var id = refCarp.push().key;
+    nuevas[id] = { nombre: nombre, padre: padre || '', creado: Date.now(), por: uid, porMail: mail };
+    porNombre[k] = id; mapa[clave] = id; ids.push(id);
+  });
+  var TANDA = 300, hechas = 0;
+  if (alAvanzar && ids.length) alAvanzar(0, ids.length);
+  var p = Promise.resolve();
+  for (var i = 0; i < ids.length; i += TANDA) {
+    (function(lote){
+      p = p.then(function(){
+        var upd = {};
+        lote.forEach(function(id){ upd[id] = nuevas[id]; });
+        return refCarp.update(upd).then(function(){
+          // Se anota ya en el índice local: el listener de la base puede tardar.
+          lote.forEach(function(id){ carpetas[id] = nuevas[id]; });
+          _idxSucio = true;
+          hechas += lote.length;
+          if (alAvanzar) alAvanzar(hechas, ids.length);
+        });
       });
-    });
-  }, Promise.resolve()).then(function(){ return { mapa: mapa, creadas: creadas }; });
+    })(ids.slice(i, i + TANDA));
+  }
+  return p.then(function(){ return { mapa: mapa, creadas: ids.length }; });
 }
 
 function subirVarios(lista, rutasCarpetas, destino, salteados, basura){
@@ -1863,12 +1918,15 @@ function subirVarios(lista, rutasCarpetas, destino, salteados, basura){
   });
   _subiendo = true;
   mostrarProgreso(rutas.length ? 'Creando carpetas…' : 'Preparando…', 0, '');
-  _asegurarCarpetas(rutas, destino).then(function(c){
+  _asegurarCarpetas(rutas, destino, function(hechas, total){
+    mostrarProgreso('Creando carpetas…', total ? hechas / total * 100 : 0, hechas + ' de ' + total);
+  }).then(function(c){
     var i = 0, ok = 0, fallo = (salteados || []).slice();
     function siguiente(){
       if (i >= lista.length) {
         _subiendo = false;
         cerrarProgreso();
+        pintar();
         if (fallo.length) resumenSubida(ok, c.creadas, fallo, basura);
         else aviso((ok === 1 ? 'Documento subido' : ok + ' documentos subidos') +
                    (c.creadas ? ' · ' + c.creadas + ' carpeta(s) nueva(s)' : '') + '.');
