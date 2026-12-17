@@ -95,7 +95,7 @@ El contenido puede ir a **Cloud Storage** en vez de a la base: el GB cuesta unas
 - **Leer no depende del interruptor:** cada documento y cada registro de versión dice dónde está su contenido con `sto: 1`. `_leerArchivo` mira `d.sto`; `_blobDeVersion(id, n, reg)` mira `reg.sto` (ahora recibe el número de versión `n`, que es el nombre del objeto en Storage). Así conviven los dos lugares durante la mudanza.
 - **Mudanza** (`pasarAStorage`): recorre las obras de a un proyecto (nunca lee la raíz `documentacion`, que traería todo el contenido), copia la versión vigente y las anteriores, **verifica que se pueda leer** y recién ahí marca `sto: 1`. No borra nada; se puede repetir (saltea lo ya copiado). **Liberar la base** (`liberarBase`) borra `documentacion/archivos/<id>` sólo si la vigente y todas las anteriores tienen `sto` y la vigente se lee de Storage.
 - **Borrar un documento** anota primero qué versiones están en Storage (de `versiones/<id>`) y después de borrar el índice borra esos objetos.
-- **Reglas de Storage** (`storage.rules` en la raíz del repo, se pegan a mano en Firebase → Storage → Reglas): Storage no puede leer `roles` de la base, así que piden sesión iniciada y dejan **leer por ruta exacta (`get`), nunca listar**; el id del documento sale del índice, protegido por rol. Tope 30 MB por objeto.
+- **Reglas de Storage** (`storage.rules` en la raíz del repo, se pegan a mano en Firebase → Storage → Reglas): Storage no puede leer `roles` de la base, así que piden sesión iniciada y dejan **leer por ruta exacta (`get`), nunca listar**; el id del documento sale del índice, protegido por rol. Tope 100 MB por objeto (igual que `maxMBStorage` en config.js).
 - **CORS:** leer el archivo desde el navegador (`getDownloadURL` + `fetch`) necesita CORS en el bucket: `documentacion/storage-cors.json`, aplicado con `gsutil cors set storage-cors.json gs://modo-prueba-bb8c2.firebasestorage.app` (Cloud Shell). Sin eso `_leerSto` falla con un mensaje que lo dice.
 
 Prueba: `t3` (38 chequeos con un Storage de mentira: apagado va a la base, prueba que falla por reglas y que anda, prender, subir y versionar en Storage, leer versiones de los dos lugares, mudanza con un documento sin contenido, repetir no duplica, liberar, borrar quita de Storage, apagar).
@@ -138,3 +138,8 @@ La pantalla se maneja como una carpeta del Finder de la Mac (pedido de Emi, 16/1
 - **No se borra una carpeta con cosas adentro.** Se avisa cuántos documentos y subcarpetas tiene y se pide vaciarla primero: un borrado en cascada acá se lleva escrituras.
 - La última obra elegida se recuerda en `localStorage docu_obra`, por equipo.
 - `sw.js` tiene su propia constante `CACHE` (`documentacion-vN`) y su alcance es sólo esta carpeta. Firebase y Google van siempre por red, nunca por caché.
+
+### Se prende solo y tope más alto (v11)
+- Mientras `global/config/docuStorage` no tiene valor, la primera vez que entra un admin o superadmin se corre `probarStorage()` callado. Si sube, lee y borra bien, se escribe `true` con una transacción (sólo si sigue sin valor) y avisa. Si falla (bucket, reglas o CORS todavía no listos) no dice nada y todo sigue en la base. «Volver a la base» deja `false` y no se vuelve a probar solo.
+- El tope por archivo depende del destino: `maxMB` (20) a la base, `maxMBStorage` (100) a Storage. `_topeMB()` / `_topeBytes()`.
+
