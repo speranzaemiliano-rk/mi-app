@@ -170,3 +170,10 @@ Si la base tarda más de 8 s, se avisa.
 - Los listeners de la base pintan con `_pintarPronto()` (30 ms, o 1,5 s durante una subida). `pintar()` directo sigue pintando al instante.
 - `_asegurarCarpetas` arma los ids localmente (completa las madres que falten) y escribe de a 300 con un `update`, con avance «Creando carpetas… X de N».
 - Prueba: t8.cjs (2191 carpetas, re-soltar no duplica, 40 archivos en sus hojas).
+
+### Seguir usando el sistema mientras sube (v16)
+- Durante una subida, la caja de progreso muestra «Podés seguir usando el sistema en otra pestaña» con un botón que abre `../` en pestaña nueva. Al leer lo soltado no aparece.
+- «← Módulos» (`#aModulos`) durante una subida o lectura abre el sistema en otra pestaña en vez de salir.
+- `beforeunload` pregunta antes de cerrar o recargar mientras `_subiendo` o `_leyendo`.
+- Una página web no puede seguir subiendo con la pestaña cerrada: la subida vive en la pestaña de Documentación.
+- Prueba: t9.cjs.
