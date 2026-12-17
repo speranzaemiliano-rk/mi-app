@@ -1239,24 +1239,59 @@ function renombrarCarpeta(id){
       .catch(function(e){ alert('No se pudo renombrar.\n\n' + _txtError(e)); });
   });
 }
+// Pregunta en la propia pantalla, no con confirm() del navegador: si alguna vez
+// se tildó «no permitir que esta página muestre más diálogos», confirm()
+// devuelve false sin mostrar nada y borrar parecía no hacer nada.
+function preguntar(titulo, texto, botonSi, peligro){
+  return new Promise(function(res){
+    modal('<h3>' + esc(titulo) + '</h3>' +
+      (texto ? '<p style="font-size:13px;color:var(--ink2);white-space:pre-line">' + esc(texto) + '</p>' : '') +
+      '<div class="pie"><button class="btn" id="pNo">Cancelar</button>' +
+      '<button class="btn pri" id="pSi"' + (peligro ? ' style="background:#DC2626;border-color:#DC2626"' : '') + '>' + esc(botonSi || 'Aceptar') + '</button></div>');
+    var listo = false;
+    function fin(v){ if (listo) return; listo = true; cerrarModal(); res(v); }
+    document.getElementById('pNo').onclick = function(){ fin(false); };
+    document.getElementById('pSi').onclick = function(){ fin(true); };
+    var velo = document.getElementById('velo');
+    if (velo) velo.addEventListener('click', function(e){ if (e.target === velo) fin(false); });
+    document.getElementById('pSi').focus();
+  });
+}
+// Si la base no contesta en un rato, se avisa en vez de quedar callado.
+function _avisarSiTarda(promesa, txt){
+  var t = setTimeout(function(){ aviso(txt || 'La base está tardando en contestar. Esperá un momento…'); }, 8000);
+  return promesa.then(function(v){ clearTimeout(t); return v; }, function(e){ clearTimeout(t); throw e; });
+}
+// Todas las carpetas que cuelgan de `id` (hijas, nietas…), sin incluirla.
+function _descendientes(id){
+  var out = [];
+  (function bajar(p){ hijasDe(p).forEach(function(h){ out.push(h.id); bajar(h.id); }); })(id);
+  return out;
+}
 function borrarCarpeta(id){
   var c = carpetas[id]; if (!c || !puedeEditar) return;
-  var dentro = cuentaEn(id), sub = hijasDe(id).length;
-  if (dentro || sub) {
-    // Nunca en cascada: acá se van escrituras.
+  var dentro = cuentaEn(id), subs = _descendientes(id);
+  if (dentro) {
+    // Con documentos adentro, nunca en cascada: acá se van archivos.
     modal('<h3>«' + esc(c.nombre) + '» no está vacía</h3>' +
-      '<div class="sub">Tiene ' + (dentro ? (dentro === 1 ? '1 documento' : dentro + ' documentos') : '') +
-      (dentro && sub ? ' y ' : '') + (sub ? (sub === 1 ? '1 subcarpeta' : sub + ' subcarpetas') : '') + '.</div>' +
-      '<p style="font-size:13px;color:var(--ink2)">Para borrarla, primero mové o borrá lo que tiene adentro.</p>' +
+      '<div class="sub">Tiene ' + (dentro === 1 ? '1 documento' : dentro + ' documentos') + ' adentro.</div>' +
+      '<p style="font-size:13px;color:var(--ink2)">Para borrarla, primero mové o borrá los documentos.</p>' +
       '<div class="pie"><button class="btn pri" id="bcOk">Entendido</button></div>');
     document.getElementById('bcOk').onclick = cerrarModal;
     return;
   }
-  if (!confirm('¿Borrar la carpeta "' + (c.nombre || '') + '"?')) return;
-  db.ref(basePath() + '/carpetas/' + id).remove().then(function(){
-    if (carpActual === id) irA(c.padre || '');
-    aviso('Carpeta borrada.');
-  }).catch(function(e){ alert('No se pudo borrar.\n\n' + _txtError(e)); });
+  // Sin documentos se borra de una vez, con las subcarpetas vacías que tenga.
+  var texto = subs.length ? 'Se borran también ' + (subs.length === 1 ? 'su subcarpeta, que está vacía.' : 'sus ' + subs.length + ' subcarpetas, que están vacías.') : '';
+  preguntar('¿Borrar la carpeta «' + (c.nombre || '') + '»?', texto, 'Borrar', true).then(function(si){
+    if (!si) return;
+    var cambios = {}; cambios[id] = null;
+    subs.forEach(function(s){ cambios[s] = null; });
+    aviso('Borrando…');
+    _avisarSiTarda(db.ref(basePath() + '/carpetas').update(cambios)).then(function(){
+      if (carpActual === id || subs.indexOf(carpActual) >= 0) irA(c.padre || '');
+      aviso(subs.length ? 'Carpeta borrada, con ' + subs.length + ' subcarpeta(s).' : 'Carpeta borrada.');
+    }).catch(function(e){ alert('No se pudo borrar.\n\n' + _txtError(e)); });
+  });
 }
 // Se mantiene el nombre de antes para lo que lo llame.
 function menuCarpeta(id){ var r = document.body.getBoundingClientRect(); abrirMenu(r.width / 2 - 110, 120, { tipo: 'carp', id: id }); }
@@ -2100,9 +2135,13 @@ function infoDoc(id, enfocarEtiqueta){
 function editarDoc(id){ infoDoc(id); }
 function borrarDoc(id){
   var d = docs[id]; if (!d || !puedeEditar) return;
-  if (!confirm('¿Borrar "' + (d.nombre || '') + '"?\n\n' +
-               peso(d.tam) + ' · subido el ' + fecha(d.creado) + ' por ' + (d.porMail || '') + '\n\n' +
-               'Se borra también el archivo. Esta acción no se puede deshacer.')) return;
+  preguntar('¿Borrar «' + (d.nombre || '') + '»?',
+            peso(d.tam) + ' · subido el ' + fecha(d.creado) + ' por ' + (d.porMail || '') + '\n\n' +
+            'Se borra también el archivo. Esta acción no se puede deshacer.', 'Borrar', true)
+    .then(function(si){ if (si) _borrarDocYa(id, d); });
+}
+function _borrarDocYa(id, d){
+  aviso('Borrando…');
   // El índice primero: si lo segundo fallara, queda un archivo huérfano
   // ocupando lugar, que es mucho menos grave que un documento listado cuyo
   // contenido ya no existe.
