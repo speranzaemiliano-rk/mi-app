@@ -1929,6 +1929,23 @@ function _asegurarCarpetas(rutas, destino, alAvanzar){
   return p.then(function(){ return { mapa: mapa, creadas: ids.length }; });
 }
 
+var _SUBIR_A_LA_VEZ = 4;
+// Mientras sube, pide que la pantalla no se apague (y así la compu no se
+// suspende) si el navegador lo permite. Si la pestaña se oculta, el pedido se
+// suelta solo: se vuelve a pedir cuando se ve de nuevo.
+var _despierta = null, _quiereDespierta = false;
+function _mantenerDespierta(si){
+  _quiereDespierta = !!si;
+  if (!si) { if (_despierta) { try { _despierta.release(); } catch (e) {} } _despierta = null; return; }
+  if (_despierta || !navigator.wakeLock || document.visibilityState !== 'visible') return;
+  navigator.wakeLock.request('screen').then(function(w){
+    _despierta = w;
+    w.addEventListener('release', function(){ if (_despierta === w) _despierta = null; });
+    if (!_quiereDespierta) _mantenerDespierta(false);
+  }).catch(function(){});
+}
+document.addEventListener('visibilitychange', function(){ if (_quiereDespierta) _mantenerDespierta(true); });
+
 function subirVarios(lista, rutasCarpetas, destino, salteados, basura){
   // Las rutas de los archivos también tienen que existir como carpetas.
   var rutas = (rutasCarpetas || []).slice();
@@ -1940,27 +1957,54 @@ function subirVarios(lista, rutasCarpetas, destino, salteados, basura){
   _asegurarCarpetas(rutas, destino, function(hechas, total){
     mostrarProgreso('Creando carpetas…', total ? hechas / total * 100 : 0, hechas + ' de ' + total);
   }).then(function(c){
-    var i = 0, ok = 0, fallo = (salteados || []).slice();
-    function siguiente(){
-      if (i >= lista.length) {
-        _subiendo = false;
-        cerrarProgreso();
-        pintar();
-        if (fallo.length) resumenSubida(ok, c.creadas, fallo, basura);
-        else aviso((ok === 1 ? 'Documento subido' : ok + ' documentos subidos') +
-                   (c.creadas ? ' · ' + c.creadas + ' carpeta(s) nueva(s)' : '') + '.');
-        return;
-      }
-      var x = lista[i++], f = x.file;
+    // Varios archivos a la vez (_SUBIR_A_LA_VEZ): cada uno espera la red, no
+    // la compu, así que en paralelo rinden mucho más. Si uno se traba, se
+    // reintenta una vez; si vuelve a trabarse queda en la lista de los que no
+    // subieron y la cola sigue con los demás.
+    var i = 0, hechos = 0, ok = 0, activos = 0, fallo = (salteados || []).slice();
+    var total = lista.length, ultimo = '';
+    _mantenerDespierta(true);
+    function mostrar(pct, detalle){
+      mostrarProgreso('Subiendo ' + Math.min(hechos + 1, total) + ' de ' + total, pct, detalle);
+    }
+    function terminar(){
+      _subiendo = false;
+      _mantenerDespierta(false);
+      cerrarProgreso();
+      pintar();
+      if (fallo.length) resumenSubida(ok, c.creadas, fallo, basura);
+      else aviso((ok === 1 ? 'Documento subido' : ok + ' documentos subidos') +
+                 (c.creadas ? ' · ' + c.creadas + ' carpeta(s) nueva(s)' : '') + '.');
+    }
+    function uno(x){
+      var f = x.file;
       var carp = x.ruta.length ? c.mapa[x.ruta.join('/')] : (destino || '');
       var donde = x.ruta.concat([f.name]).join(' / ');
-      mostrarProgreso('Subiendo ' + i + ' de ' + lista.length, 0, donde);
-      subirUno(f, function(pct){
-        mostrarProgreso('Subiendo ' + i + ' de ' + lista.length, pct, donde + ' · ' + peso(f.size));
-      }, carp).then(function(){ ok++; siguiente(); })
-        .catch(function(err){ fallo.push({ nombre: donde, motivo: _txtError(err) }); siguiente(); });
+      function intentar(n){
+        ultimo = donde; mostrar(0, donde);
+        return subirUno(f, function(pct){
+          ultimo = donde; mostrar(pct, donde + ' · ' + peso(f.size));
+        }, carp).catch(function(err){
+          if (!n && /se trabó/.test(_txtError(err))) return intentar(1);
+          throw err;
+        });
+      }
+      return intentar(0).then(function(){ ok++; }, function(err){
+        fallo.push({ nombre: donde, motivo: _txtError(err) });
+      });
     }
-    siguiente();
+    function siguiente(){
+      if (i >= total) { if (!activos) terminar(); return; }
+      var x = lista[i++];
+      activos++;
+      uno(x).then(function(){
+        activos--; hechos++;
+        mostrar(0, ultimo);
+        siguiente();
+      });
+    }
+    if (!total) { terminar(); return; }
+    for (var k = 0; k < Math.min(_SUBIR_A_LA_VEZ, total); k++) siguiente();
   }).catch(function(e){
     _subiendo = false;
     cerrarProgreso();
@@ -2064,7 +2108,7 @@ function subirUno(file, onProgreso, carpetaId){
     return contenido.then(function(c){
       var partes = c.partes;
       return Promise.resolve().then(function(){
-        return db.ref(basePath() + '/docs/' + id).set({
+        return _conTope(db.ref(basePath() + '/docs/' + id).set({
           nombre: f.name,
           carpeta: carpetaId != null ? carpetaId : (carpActual || ''),
           etiqueta: '',
@@ -2077,7 +2121,7 @@ function subirUno(file, onProgreso, carpetaId){
           sto: c.sto,
           ver: 1,
           creado: Date.now(), por: uid, porMail: mail
-        });
+        }), _STO_QUIETO, 'la base no contestó al anotarlo');
       }).then(function(){ if (onProgreso) onProgreso(100); });
     });
   });
@@ -2289,15 +2333,45 @@ function _borrarDocYa(id, d){
    El id del documento sale del índice, que sí está protegido por rol.
    ══════════════════════════════════════════════════════════════════ */
 function _rutaSto(docId, n){ return 'documentacion/' + docId + '/v' + (n || 1); }
+// Si una subida pasa _STO_QUIETO ms sin avanzar (la compu se suspendió, se
+// cortó internet), se cancela y se rechaza: así un archivo trabado no frena
+// toda la cola. Cada avance reinicia la cuenta, así que un archivo grande con
+// conexión lenta no se corta mientras siga subiendo.
+var _STO_QUIETO = 90000;
 function _subirSto(docId, n, blob, nombre, onProgreso){
   return new Promise(function(res, rej){
     var tarea = sto.ref(_rutaSto(docId, n)).put(blob, {
       contentType: blob.type || 'application/octet-stream',
       customMetadata: { nombre: String(nombre || ''), por: String(mail || '') }
     });
+    var listo = false, reloj = null;
+    function vigilar(){
+      clearTimeout(reloj);
+      reloj = setTimeout(function(){
+        if (listo) return;
+        listo = true;
+        try { tarea.cancel(); } catch (e) {}
+        rej(new Error('se trabó (pasó ' + Math.round(_STO_QUIETO / 1000) + ' s sin avanzar)'));
+      }, _STO_QUIETO);
+    }
+    vigilar();
     tarea.on('state_changed', function(s){
+      if (listo) return;
+      vigilar();
       if (onProgreso && s.totalBytes) onProgreso(Math.round(s.bytesTransferred / s.totalBytes * 96));
-    }, function(e){ rej(_errSto(e)); }, function(){ res(); });
+    }, function(e){
+      if (listo) return; listo = true; clearTimeout(reloj); rej(_errSto(e));
+    }, function(){
+      if (listo) return; listo = true; clearTimeout(reloj); res();
+    });
+  });
+}
+// Una promesa que se rinde si no termina a tiempo (para la escritura del
+// índice: sin conexión, la base la deja esperando para siempre).
+function _conTope(p, ms, txt){
+  return new Promise(function(res, rej){
+    var t = setTimeout(function(){ rej(new Error(txt)); }, ms);
+    p.then(function(v){ clearTimeout(t); res(v); }, function(e){ clearTimeout(t); rej(e); });
   });
 }
 function _leerSto(docId, n, mime){
