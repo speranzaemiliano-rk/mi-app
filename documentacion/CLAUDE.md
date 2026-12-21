@@ -177,3 +177,10 @@ Si la base tarda más de 8 s, se avisa.
 - `beforeunload` pregunta antes de cerrar o recargar mientras `_subiendo` o `_leyendo`.
 - Una página web no puede seguir subiendo con la pestaña cerrada: la subida vive en la pestaña de Documentación.
 - Prueba: t9.cjs.
+
+## Subidas grandes (v17)
+- El 21/12 una subida de 22.373 archivos quedó colgada en el 10.011: el `put` de Storage nunca avanzó (compu suspendida o corte de red) y la cola esperaba cada archivo sin límite.
+- `_subirSto` cancela y rechaza si pasan `_STO_QUIETO` (90 s) sin avance; cada avance reinicia la cuenta. La escritura del índice tiene el mismo tope (`_conTope`).
+- `subirVarios` sube `_SUBIR_A_LA_VEZ` (4) archivos a la vez. Un archivo trabado se reintenta una vez; si vuelve a trabarse queda en el resumen final y la cola sigue.
+- Mientras sube pide `navigator.wakeLock` (pantalla prendida) y lo suelta al terminar.
+- Retomar: volver a soltar las mismas carpetas en el mismo destino; `prepararSubida` saltea lo que ya está (mismo nombre y peso).
