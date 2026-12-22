@@ -188,3 +188,8 @@ Si la base tarda más de 8 s, se avisa.
 ## Nombres completos (v18)
 - Los nombres de carpetas y documentos ya no se cortan con «…»: en la barra lateral, en íconos y en lista pasan a otra línea.
 - La barra lateral se ensancha arrastrando el tirador (#tirador, entre 200 y 700 px). El ancho se guarda en localStorage (`docu_anchoArbol`). Con doble clic vuelve a 300 px.
+
+## Control de lo subido (v19)
+- La ventana antes de subir trae un «Control por carpeta»: por cada carpeta de primer nivel (o la de adentro, si se soltó una sola), cuántos archivos hay en la compu, cuántos ya están en la nube, cuántos faltan y cuántos no se pueden subir. Los que ya están se cuentan, no se listan uno por uno.
+- Botón **Verificar** (input `webkitdirectory`): elige una carpeta de la compu y abre el mismo control sin subir nada; «Subir los que faltan» sube sólo lo que no está. Si la carpeta elegida se llama como la abierta (y no tiene una hija con ese nombre), se compara contra la abierta.
+- Rutas largas: si Windows no deja leer el archivo (más de 260 letras), el navegador no puede abrirlo ni renombrarlo en el disco. El sistema explica que hay que mover o acortar la carpeta en la compu. El nombre en la nube no influye (Storage guarda por id).

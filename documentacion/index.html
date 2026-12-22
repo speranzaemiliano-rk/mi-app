@@ -294,6 +294,7 @@ tr.it2.dropin td{background:var(--accPale)!important}
         </div>
         <button class="tb" id="bAcciones" title="Acciones sobre lo seleccionado"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>▾</button>
         <button class="tb" id="btnSubir" title="Subir archivos a esta carpeta"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5M5 20h14"/></svg>Subir</button>
+        <button class="tb" id="btnVerificar" title="Elegí una carpeta de la compu y te muestro qué está en la nube y qué falta, sin subir nada"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg>Verificar</button>
         <div id="buscaCaja">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
           <input id="busca" type="text" placeholder="Buscar" autocomplete="off" title="Busca por nombre, etiqueta o nota en todo el proyecto">
@@ -312,6 +313,7 @@ tr.it2.dropin td{background:var(--accPale)!important}
 </div>
 
 <input type="file" id="archivoInput" multiple class="hid">
+<input type="file" id="carpetaInput" webkitdirectory multiple class="hid">
 <div id="aviso"></div>
 
 <script src="https://accounts.google.com/gsi/client" async defer></script>
@@ -918,6 +920,7 @@ function pintarBarra(){
   document.getElementById('bAdelante').disabled = histPos >= hist.length - 1;
   document.querySelectorAll('#vistas [data-vista]').forEach(function(b){ b.classList.toggle('on', b.dataset.vista === vista); });
   document.getElementById('btnSubir').disabled = !puedeEditar;
+  document.getElementById('btnVerificar').disabled = !puedeEditar;
   document.getElementById('btnNuevaCarp').classList.toggle('hid', !puedeEditar);
   var al = document.getElementById('aviLector');
   al.classList.toggle('hid', puedeEditar);
@@ -1408,6 +1411,32 @@ function elegirArchivos(dest){
   document.getElementById('archivoInput').click();
 }
 document.getElementById('btnSubir').onclick = function(){ elegirArchivos(); };
+// «Verificar» (v19): se elige una carpeta de la compu y se compara con la
+// nube sin subir nada. La ventana es la misma de la subida, con el control
+// por carpeta arriba; desde ahí se pueden subir sólo los que faltan.
+var _soloVerificar = false;
+document.getElementById('btnVerificar').onclick = function(){
+  if (!puedeEditar) return;
+  _destSubida = filtroTexto || filtroEtiqueta ? '' : carpActual || '';
+  document.getElementById('carpetaInput').click();
+};
+document.getElementById('carpetaInput').onchange = function(){
+  var fs = Array.prototype.slice.call(this.files || []);
+  this.value = '';
+  if (!fs.length) return;
+  var lista = [], rutas = [], vistas = {};
+  fs.forEach(function(f){
+    var partes = String(f.webkitRelativePath || f.name).split('/').filter(Boolean);
+    var ruta = partes.slice(0, -1);
+    for (var k = 1; k <= ruta.length; k++) {
+      var cl = ruta.slice(0, k).join('/');
+      if (!vistas[cl]) { vistas[cl] = 1; rutas.push(ruta.slice(0, k)); }
+    }
+    lista.push({ file: f, ruta: ruta });
+  });
+  _soloVerificar = true;
+  prepararSubida(lista, rutas, _destSubida || '', 0, []);
+};
 document.getElementById('archivoInput').onchange = function(){
   var fs = Array.prototype.slice.call(this.files || []);
   this.value = '';
@@ -1807,29 +1836,99 @@ function _carpetaExistente(destino, ruta){
   return padre;
 }
 
+// Control por carpeta (v19): para cada carpeta de primer nivel de lo soltado,
+// cuántos archivos hay en la compu, cuántos ya están en la nube, cuántos
+// faltan subir y cuántos no se pueden subir (y por qué).
+function _controlNuevo(){ return { orden: [], filas: {} }; }
+function _controlSumar(ctl, top, campo){
+  if (!ctl.filas[top]) { ctl.filas[top] = { compu: 0, nube: 0, subir: 0, no: 0 }; ctl.orden.push(top); }
+  ctl.filas[top][campo]++;
+  if (campo !== 'compu') ctl.filas[top].compu++;
+}
+function _controlHtml(ctl){
+  if (!ctl.orden.length) return '';
+  var tot = { compu: 0, nube: 0, subir: 0, no: 0 };
+  var filas = ctl.orden.slice().sort(function(a, b){ return a.localeCompare(b, 'es'); }).map(function(top){
+    var f = ctl.filas[top];
+    tot.compu += f.compu; tot.nube += f.nube; tot.subir += f.subir; tot.no += f.no;
+    var ok = !f.subir && !f.no;
+    return '<tr><td style="white-space:normal;overflow-wrap:anywhere">' + (ok ? '✅ ' : '') + esc(top) + '</td>' +
+      '<td class="num">' + f.compu + '</td><td class="num">' + f.nube + '</td>' +
+      '<td class="num"' + (f.subir ? ' style="color:var(--acc2);font-weight:600"' : '') + '>' + f.subir + '</td>' +
+      '<td class="num"' + (f.no ? ' style="color:var(--bad)"' : '') + '>' + f.no + '</td></tr>';
+  }).join('');
+  return '<div style="margin:6px 0 4px;font-size:13px;font-weight:600">Control por carpeta</div>' +
+    '<div style="max-height:240px;overflow:auto;border:1px solid var(--line);border-radius:8px">' +
+    '<table id="tControl" style="width:100%"><thead><tr><th>Carpeta</th><th>En la compu</th><th>Ya en la nube</th>' +
+      '<th>Faltan subir</th><th>No se pueden</th></tr></thead><tbody>' + filas +
+      '<tr style="font-weight:600"><td>Total</td><td class="num">' + tot.compu + '</td><td class="num">' + tot.nube +
+      '</td><td class="num">' + tot.subir + '</td><td class="num">' + tot.no + '</td></tr>' +
+    '</tbody></table></div>';
+}
+// Qué hacer con los que no se pueden subir, según el motivo.
+function _consejosNoSuben(salteados){
+  var largos = salteados.filter(function(s){ return /no se pudo leer/.test(s.motivo); }).length;
+  var grandes = salteados.filter(function(s){ return /el tope es/.test(s.motivo); }).length;
+  var vacios = salteados.filter(function(s){ return /vacío/.test(s.motivo); }).length;
+  var t = [];
+  if (largos) t.push('<li><b>No se pudo leer (' + largos + ')</b>: casi siempre es porque la ruta en la compu es muy larga ' +
+    '(Windows no deja leer rutas de más de 260 letras). El navegador no puede abrirlos ni cambiarles el nombre. ' +
+    'Mové esa carpeta en la compu a un lugar más corto (por ejemplo <b>C:\\Subir</b>) o acortá los nombres de las carpetas, y soltala de nuevo.</li>');
+  if (grandes) t.push('<li><b>Muy pesados (' + grandes + ')</b>: pasan el tope de ' + _topeMB() + ' MB. Quedan en la compu o en Drive.</li>');
+  if (vacios) t.push('<li><b>Vacíos (' + vacios + ')</b>: no tienen nada adentro (0 bytes); no se pierde nada.</li>');
+  return t.length ? '<ul style="font-size:12.5px;color:var(--ink2);margin:8px 0 0;padding-left:18px;line-height:1.5">' + t.join('') + '</ul>' : '';
+}
+
 function prepararSubida(lista, rutasCarpetas, destino, basura, errores){
-  var subir = [], salteados = (errores || []).slice();
+  var subir = [], salteados = [], yaEstan = 0;
+  var verificar = _soloVerificar; _soloVerificar = false;
+  // Al verificar, si se eligió la misma carpeta que está abierta (por ejemplo
+  // «Estudio» estando en Remoto › Estudio), se compara contra ésta y no contra
+  // una «Estudio» adentro de ella.
+  if (verificar && destino && lista.length) {
+    var raiz = lista[0].ruta[0], nomDest = norm((carpetas[destino] || {}).nombre || '');
+    var todos = lista.every(function(x){ return x.ruta[0] === raiz; });
+    if (todos && raiz && norm(raiz) === nomDest && !_hijaLlamada(destino, raiz)) {
+      lista = lista.map(function(x){ return { file: x.file, ruta: x.ruta.slice(1) }; });
+      rutasCarpetas = rutasCarpetas.map(function(r){ return r.slice(1); }).filter(function(r){ return r.length; });
+    }
+  }
+  // Si todo lo soltado está adentro de una sola carpeta, el control se arma con
+  // las carpetas que tiene adentro (soltar «Estudio» da una fila por cada una).
+  var primeras = {};
+  lista.forEach(function(x){ primeras[x.ruta[0] || ''] = 1; });
+  (errores || []).forEach(function(s){ primeras[String(s.nombre).split(' / ')[0]] = 1; });
+  var nivel = Object.keys(primeras).length === 1 && Object.keys(primeras)[0] ? 2 : 1;
+  function topDe(ruta){
+    if (!ruta.length) return '(archivos sueltos)';
+    return ruta.slice(0, Math.min(nivel, ruta.length)).join(' / ');
+  }
+  var ctl = _controlNuevo();
+  (errores || []).forEach(function(s){
+    salteados.push(s);
+    _controlSumar(ctl, topDe(String(s.nombre).split(' / ').slice(0, -1)), 'no');
+  });
   lista.forEach(function(x){
     var f = x.file, donde = x.ruta.concat([f.name]).join(' / ');
+    var top = topDe(x.ruta);
     if (_esBasura(f.name)) { basura++; return; }
+    function no(motivo){ salteados.push({ nombre: donde, motivo: motivo }); _controlSumar(ctl, top, 'no'); }
     if (!f.size && !f.type && x.ruta.length === 0 && !/\.[a-z0-9]{1,6}$/i.test(f.name)) {
       // Así llega una carpeta en un navegador que no deja recorrerlas.
-      salteados.push({ nombre: donde, motivo: 'parece una carpeta y este navegador no deja subirlas arrastrando' });
+      no('parece una carpeta y este navegador no deja subirlas arrastrando');
       return;
     }
-    if (!f.size) { salteados.push({ nombre: donde, motivo: 'está vacío (0 bytes)' }); return; }
+    if (!f.size) { no('está vacío (0 bytes)'); return; }
     // Las fotos pueden pasar el tope y quedar abajo al achicarse: ésas se
     // prueban igual. Un PDF o un Excel no se achica, así que ni se intenta.
     if (f.size > _topeBytes() && !/^image\//.test(f.type || '')) {
-      salteados.push({ nombre: donde, motivo: 'pesa ' + peso(f.size) + ' y el tope es ' + _topeMB() + ' MB' });
+      no('pesa ' + peso(f.size) + ' y el tope es ' + _topeMB() + ' MB');
       return;
     }
     var yaCarp = _carpetaExistente(destino, x.ruta);
-    if (yaCarp !== null && _yaEsta(yaCarp, f)) {
-      salteados.push({ nombre: donde, motivo: 'ya está en esa carpeta (mismo nombre y peso)' });
-      return;
-    }
+    if (yaCarp !== null && _yaEsta(yaCarp, f)) { yaEstan++; _controlSumar(ctl, top, 'nube'); return; }
     subir.push(x);
+    _controlSumar(ctl, top, 'subir');
   });
 
   // Carpetas de primer nivel soltadas que ya existían en el destino.
@@ -1839,36 +1938,56 @@ function prepararSubida(lista, rutasCarpetas, destino, basura, errores){
   });
   var nuevas = rutasCarpetas.filter(function(r){ return _carpetaExistente(destino, r) === null; }).length;
   var total = subir.reduce(function(a, x){ return a + x.file.size; }, 0);
+  var conControl = verificar || yaEstan > 0 || rutasCarpetas.length > 0;
 
-  if (!subir.length && !nuevas) {
-    if (salteados.length) resumenSubida(0, 0, salteados, basura);
-    else aviso('No había nada para subir.');
-    return;
-  }
   // Pocos archivos sueltos y nada raro: se sube directo, como siempre.
-  if (!rutasCarpetas.length && !salteados.length && subir.length <= 10) {
+  if (!verificar && !rutasCarpetas.length && !salteados.length && !yaEstan && subir.length <= 10 && subir.length) {
     subirVarios(subir, [], destino, [], basura);
     return;
   }
-  var html = '<h3>Subir a «' + esc(_nombreDestino(destino)) + '»</h3>' +
+  if (!verificar && !subir.length && !nuevas && !salteados.length && !yaEstan) {
+    aviso('No había nada para subir.');
+    return;
+  }
+  var falta = subir.length || nuevas;
+  var html = '<h3>' + (verificar ? 'Control de lo elegido contra «' : 'Subir a «') + esc(_nombreDestino(destino)) + '»</h3>' +
     '<div class="sub">' +
-      (subir.length === 1 ? '1 archivo' : subir.length + ' archivos') + ' · ' + peso(total) +
+      (subir.length
+        ? (subir.length === 1 ? 'Falta subir 1 archivo' : 'Faltan subir ' + subir.length + ' archivos') + ' · ' + peso(total)
+        : 'No falta subir ningún archivo') +
+      (yaEstan ? ' · ' + yaEstan + ' ya ' + (yaEstan === 1 ? 'está' : 'están') + ' en la nube' : '') +
       (nuevas ? ' · ' + (nuevas === 1 ? '1 carpeta nueva' : nuevas + ' carpetas nuevas') : '') +
     '</div>';
-  if (fusion.length) {
+  if (!subir.length && !salteados.length) {
+    html += '<p style="font-size:13.5px;color:var(--ok, #137A43);font-weight:600">✅ Está todo en la nube.</p>';
+  } else if (!subir.length) {
+    html += '<p style="font-size:13.5px;color:var(--ink2)">Está todo en la nube, salvo los que no se pueden subir (abajo dice por qué).</p>';
+  }
+  if (fusion.length && subir.length) {
     html += '<p style="font-size:13px;color:var(--ink2)">' +
       (fusion.length === 1 ? 'La carpeta «' + esc(fusion[0]) + '» ya existe acá: '
                            : 'Las carpetas «' + fusion.map(esc).join('», «') + '» ya existen acá: ') +
       'lo nuevo se suma adentro, sin duplicarla.</p>';
   }
-  html += _listaSalteados(salteados, 'No se van a subir');
+  if (conControl) html += _controlHtml(ctl);
+  if (subir.length && subir.length <= 300) {
+    html += '<div style="margin:12px 0 4px;font-size:13px;font-weight:600">Faltan subir (' + subir.length + '):</div>' +
+      '<div style="max-height:160px;overflow:auto;font-size:12.5px;color:var(--ink2);border:1px solid var(--line);' +
+        'border-radius:8px;padding:8px 10px;background:var(--bg2)">' +
+      subir.map(function(x){ return '<div style="padding:2px 0">' + esc(x.ruta.concat([x.file.name]).join(' / ')) + '</div>'; }).join('') +
+      '</div>';
+  }
+  html += _listaSalteados(salteados, 'No se pueden subir');
+  html += _consejosNoSuben(salteados);
   if (basura) html += '<p style="font-size:12px;color:var(--ink3)">Se ignoran ' + basura +
                       ' archivo(s) ocultos o del sistema (Thumbs.db, .DS_Store y similares).</p>';
-  html += '<div class="pie"><button class="btn" id="sCancelar">Cancelar</button>' +
-          '<button class="btn pri" id="sSubir">' + (subir.length ? 'Subir' : 'Crear las carpetas') + '</button></div>';
-  modal(html);
+  html += '<div class="pie"><button class="btn" id="sCancelar">' + (falta ? 'Cancelar' : 'Cerrar') + '</button>' +
+          (falta ? '<button class="btn pri" id="sSubir">' +
+            (subir.length ? (verificar || yaEstan ? 'Subir los que faltan' : 'Subir') : 'Crear las carpetas') + '</button>' : '') +
+          '</div>';
+  modal(html, conControl);
   document.getElementById('sCancelar').onclick = cerrarModal;
-  document.getElementById('sSubir').onclick = function(){
+  if (falta) document.getElementById('sSubir').onclick = function(){
     cerrarModal();
     subirVarios(subir, rutasCarpetas, destino, salteados, basura);
   };
