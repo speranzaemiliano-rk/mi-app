@@ -396,9 +396,9 @@ tr.it2.dropin td{background:var(--accPale)!important}
 
 var CFG = window.DOCU_CONFIG || {};
 var MAX_MB     = CFG.maxMB || 20;          // tope si el archivo va a la base
-var MAX_MB_STO = CFG.maxMBStorage || 100;  // tope si va a Storage
+var MAX_MB_STO = CFG.maxMBStorage || 1024; // tope si va a Storage (1 GB desde v20)
 // El tope depende de adónde va el archivo: a la base entra poco (base64);
-// a Storage entra bastante más (las reglas de Storage aceptan hasta 100 MB).
+// a Storage entra bastante más (las reglas de Storage aceptan hasta 1 GB).
 function _topeMB(){ return _usaStorage ? MAX_MB_STO : MAX_MB; }
 function _topeBytes(){ return _topeMB() * 1024 * 1024; }
 var PEDAZO     = 512 * 1024;          // tamaño de cada pedazo de base64
@@ -1865,6 +1865,51 @@ function _controlHtml(ctl){
       '</td><td class="num">' + tot.subir + '</td><td class="num">' + tot.no + '</td></tr>' +
     '</tbody></table></div>';
 }
+// Los archivos que faltan o no se pueden subir, agrupados por motivo (v20).
+function _gruposFaltantes(subir, salteados){
+  var g = [
+    { clave: 'subir', titulo: 'Faltan subir', color: 'var(--acc2)', items: [] },
+    { clave: 'pesados', titulo: 'Muy pesados (pasan el tope de ' + _topeMB() + ' MB)', color: 'var(--bad)', items: [] },
+    { clave: 'leer', titulo: 'No se pudieron leer (ruta muy larga)', color: 'var(--bad)', items: [] },
+    { clave: 'vacios', titulo: 'Vacíos (0 bytes)', color: 'var(--ink3)', items: [] },
+    { clave: 'otros', titulo: 'Otros', color: 'var(--ink3)', items: [] }
+  ];
+  function grupo(c){ return g.filter(function(x){ return x.clave === c; })[0]; }
+  subir.forEach(function(x){
+    grupo('subir').items.push({ ruta: x.ruta.concat([x.file.name]).join(' / '), extra: peso(x.file.size) });
+  });
+  salteados.forEach(function(s){
+    var m = String(s.motivo || ''), pe = /pesa (.+?) y el tope/.exec(m);
+    if (pe) grupo('pesados').items.push({ ruta: s.nombre, extra: pe[1] });
+    else if (/no se pudo leer/.test(m)) grupo('leer').items.push({ ruta: s.nombre, extra: /carpeta/.test(m) ? 'carpeta entera' : '' });
+    else if (/vacío/.test(m)) grupo('vacios').items.push({ ruta: s.nombre, extra: '' });
+    else grupo('otros').items.push({ ruta: s.nombre, extra: m });
+  });
+  return g;
+}
+function _gruposHtml(grupos){
+  return grupos.filter(function(g){ return g.items.length; }).map(function(g){
+    return '<div class="grupoFalta" data-grupo="' + g.clave + '" style="margin:12px 0 4px;font-size:13px;font-weight:600;color:' + g.color + '">' +
+        esc(g.titulo) + ' (' + g.items.length + '):</div>' +
+      '<div style="max-height:' + (g.items.length > 12 ? '200px' : 'none') + ';overflow:auto;font-size:12.5px;color:var(--ink2);' +
+        'border:1px solid var(--line);border-radius:8px;padding:6px 10px;background:var(--bg2)">' +
+      g.items.map(function(it){
+        return '<div style="padding:2px 0;overflow-wrap:anywhere">' + esc(it.ruta) +
+          (it.extra ? ' <span style="color:var(--ink3)">— ' + esc(it.extra) + '</span>' : '') + '</div>';
+      }).join('') + '</div>';
+  }).join('');
+}
+function _gruposTexto(grupos, destino){
+  var t = ['Control de Documentación — ' + destino, new Date().toLocaleString('es-AR'), ''];
+  grupos.forEach(function(g){
+    if (!g.items.length) return;
+    t.push(g.titulo + ' (' + g.items.length + '):');
+    g.items.forEach(function(it){ t.push('  ' + it.ruta + (it.extra ? ' — ' + it.extra : '')); });
+    t.push('');
+  });
+  return t.join('\r\n');
+}
+
 // Qué hacer con los que no se pueden subir, según el motivo.
 function _consejosNoSuben(salteados){
   var largos = salteados.filter(function(s){ return /no se pudo leer/.test(s.motivo); }).length;
@@ -1970,23 +2015,38 @@ function prepararSubida(lista, rutasCarpetas, destino, basura, errores){
       'lo nuevo se suma adentro, sin duplicarla.</p>';
   }
   if (conControl) html += _controlHtml(ctl);
-  if (subir.length && subir.length <= 300) {
-    html += '<div style="margin:12px 0 4px;font-size:13px;font-weight:600">Faltan subir (' + subir.length + '):</div>' +
-      '<div style="max-height:160px;overflow:auto;font-size:12.5px;color:var(--ink2);border:1px solid var(--line);' +
-        'border-radius:8px;padding:8px 10px;background:var(--bg2)">' +
-      subir.map(function(x){ return '<div style="padding:2px 0">' + esc(x.ruta.concat([x.file.name]).join(' / ')) + '</div>'; }).join('') +
-      '</div>';
-  }
-  html += _listaSalteados(salteados, 'No se pueden subir');
+  // v20: cada archivo que falta o que no se puede subir, con su ruta entera,
+  // agrupado por motivo y a la vista; y la lista completa para descargar.
+  var grupos = _gruposFaltantes(subir, salteados);
+  html += _gruposHtml(grupos);
   html += _consejosNoSuben(salteados);
+  if (grupos.some(function(g){ return g.items.length; })) {
+    html += '<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">' +
+      '<button class="btn sm" id="sDescargar">⬇ Descargar la lista</button>' +
+      '<button class="btn sm" id="sCopiar">Copiar la lista</button></div>';
+  }
   if (basura) html += '<p style="font-size:12px;color:var(--ink3)">Se ignoran ' + basura +
                       ' archivo(s) ocultos o del sistema (Thumbs.db, .DS_Store y similares).</p>';
   html += '<div class="pie"><button class="btn" id="sCancelar">' + (falta ? 'Cancelar' : 'Cerrar') + '</button>' +
           (falta ? '<button class="btn pri" id="sSubir">' +
             (subir.length ? (verificar || yaEstan ? 'Subir los que faltan' : 'Subir') : 'Crear las carpetas') + '</button>' : '') +
           '</div>';
-  modal(html, conControl);
+  modal(html, conControl || grupos.some(function(g){ return g.items.length; }));
   document.getElementById('sCancelar').onclick = cerrarModal;
+  var bD = document.getElementById('sDescargar'), bC = document.getElementById('sCopiar');
+  var txtLista = _gruposTexto(grupos, _nombreDestino(destino));
+  if (bD) bD.onclick = function(){
+    var url = URL.createObjectURL(new Blob([txtLista], { type: 'text/plain;charset=utf-8' }));
+    var a = document.createElement('a');
+    a.href = url; a.download = 'control-documentacion.txt';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 60000);
+  };
+  if (bC) bC.onclick = function(){
+    var hecho = function(){ aviso('Lista copiada. Pegala donde quieras.'); };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txtLista).then(hecho, function(){ aviso('No se pudo copiar: usá «Descargar la lista».'); });
+    else aviso('Este navegador no deja copiar: usá «Descargar la lista».');
+  };
   if (falta) document.getElementById('sSubir').onclick = function(){
     cerrarModal();
     subirVarios(subir, rutasCarpetas, destino, salteados, basura);

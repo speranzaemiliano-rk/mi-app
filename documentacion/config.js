@@ -52,7 +52,7 @@ window.DOCU_CONFIG = {
   maxMB: 20,
   // Tope por archivo cuando se guarda en Firebase Storage (no pesa en la base).
   // Tiene que coincidir con el de storage.rules.
-  maxMBStorage: 100,
+  maxMBStorage: 1024,
   // Etiquetas sugeridas al subir. Son libres: se puede escribir cualquier otra.
   etiquetas: ['Escritura', 'Posesión', 'Fondos', 'Contable', 'Plano', 'Reglamento',
               'Boleto', 'Impuestos', 'Seguro', 'Contrato', 'Acta', 'Otro'],
