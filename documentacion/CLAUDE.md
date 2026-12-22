@@ -184,3 +184,7 @@ Si la base tarda más de 8 s, se avisa.
 - `subirVarios` sube `_SUBIR_A_LA_VEZ` (4) archivos a la vez. Un archivo trabado se reintenta una vez; si vuelve a trabarse queda en el resumen final y la cola sigue.
 - Mientras sube pide `navigator.wakeLock` (pantalla prendida) y lo suelta al terminar.
 - Retomar: volver a soltar las mismas carpetas en el mismo destino; `prepararSubida` saltea lo que ya está (mismo nombre y peso).
+
+## Nombres completos (v18)
+- Los nombres de carpetas y documentos ya no se cortan con «…»: en la barra lateral, en íconos y en lista pasan a otra línea.
+- La barra lateral se ensancha arrastrando el tirador (#tirador, entre 200 y 700 px). El ancho se guarda en localStorage (`docu_anchoArbol`). Con doble clic vuelve a 300 px.
