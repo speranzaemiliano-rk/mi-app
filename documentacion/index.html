@@ -2862,35 +2862,82 @@ var GOO = CFG.google || {};
 var _gTok = null;                      // { token, vence }
 var _gCarpetas = {};                   // ruta → id, para no re-buscarla
 
+// v21: Google pide elegir la cuenta sólo la primera vez. Después se pide el
+// permiso «en silencio» (prompt vacío + la cuenta del sistema como pista): la
+// ventanita de Google se abre y se cierra sola. El permiso vale ~1 hora y se
+// guarda en esta pestaña (sessionStorage), así recargar no lo vuelve a pedir.
+// Si Google no lo da en silencio (otra cuenta, permiso vencido), la próxima
+// vez vuelve a mostrar el selector.
+var G_CUENTA_CLAVE = 'docu_gCuentaOk', G_TOK_CLAVE = 'docu_gTok';
+function _gTokGuardado(){
+  if (_gTok) return _gTok;
+  try {
+    var t = JSON.parse(sessionStorage.getItem(G_TOK_CLAVE) || 'null');
+    if (t && t.token && t.vence > Date.now() + 60000) _gTok = t;
+  } catch (e) {}
+  return _gTok;
+}
+function _gCuentaOk(){ try { return localStorage.getItem(G_CUENTA_CLAVE) || ''; } catch (e) { return ''; } }
 function _googleToken(forzar){
-  if (!forzar && _gTok && _gTok.vence > Date.now() + 60000) return Promise.resolve(_gTok.token);
+  var g = _gTokGuardado();
+  if (!forzar && g && g.vence > Date.now() + 60000) return Promise.resolve(g.token);
   if (!_gClientId) {
     return Promise.reject(new Error('Falta el ID de cliente de Google. Cargalo en el sistema, en Config → Lectura automática de Gmail: es el mismo.'));
   }
   if (!window.google || !google.accounts || !google.accounts.oauth2) {
     return Promise.reject(new Error('La librería de Google todavía no cargó. Esperá unos segundos y volvé a intentar.'));
   }
+  var cuenta = forzar ? '' : _gCuentaOk();
+  var silencio = !!cuenta;
   return new Promise(function(res, rej){
-    var cliente = google.accounts.oauth2.initTokenClient({
+    function fallo(r){
+      if (silencio) {
+        // No salió en silencio: la próxima vez se muestra el selector.
+        try { localStorage.removeItem(G_CUENTA_CLAVE); } catch (e) {}
+        rej(new Error('Google pidió elegir la cuenta de nuevo. Tocá otra vez y elegí la cuenta de Google que usás para Documentación.'));
+        return;
+      }
+      rej(new Error('Google no dio permiso' + (r && (r.error || r.type) ? ': ' + (r.error || r.type) : '.') +
+        ' Revisá que el permiso drive.file esté en la pantalla de consentimiento y, si la app está en modo Prueba, que tu cuenta esté como usuario de prueba.'));
+    }
+    var opciones = {
       client_id: _gClientId,
       scope: GOO.scope || 'https://www.googleapis.com/auth/drive.file',
       callback: function(r){
-        if (!r || r.error) {
-          rej(new Error('Google no dio permiso' + (r && r.error ? ': ' + r.error : '.') +
-            ' Revisá que el permiso drive.file esté en la pantalla de consentimiento y, si la app está en modo Prueba, que tu cuenta esté como usuario de prueba.'));
-          return;
-        }
+        if (!r || r.error) { fallo(r); return; }
         // GIS no dice cuándo vence; una hora es lo habitual y ante un 401 se
         // vuelve a pedir igual, así que alcanza con quedarse corto.
         _gTok = { token: r.access_token, vence: Date.now() + 50 * 60 * 1000 };
-        res(r.access_token);
-      }
-    });
-    // Siempre el selector de cuenta: cada uno entra desde su navegador, a
-    // veces logueado con su cuenta personal, y con la equivocada Google
-    // contesta «acceso denegado». Mismo criterio que la lectura de Gmail.
-    cliente.requestAccessToken({ prompt: forzar ? 'consent' : 'select_account' });
+        try { sessionStorage.setItem(G_TOK_CLAVE, JSON.stringify(_gTok)); } catch (e) {}
+        var tok = r.access_token;
+        _gCuentaReal(tok).then(function(email){
+          try { localStorage.setItem(G_CUENTA_CLAVE, email || cuenta || mail || '1'); } catch (e) {}
+          res(tok);
+        });
+      },
+      error_callback: function(e){ fallo(e); }
+    };
+    if (silencio) opciones.login_hint = cuenta.indexOf('@') > 0 ? cuenta : mail;
+    var cliente = google.accounts.oauth2.initTokenClient(opciones);
+    // La primera vez (o si falló), el selector de cuenta: cada uno entra desde
+    // su navegador, a veces logueado con su cuenta personal, y con la
+    // equivocada Google contesta «acceso denegado».
+    cliente.requestAccessToken({ prompt: forzar ? 'consent' : (silencio ? '' : 'select_account') });
   });
+}
+// Con varias cuentas de Google abiertas en el navegador, Hojas de cálculo
+// pregunta con cuál abrir. `authuser` le dice cuál: la que dio el permiso.
+function _conCuenta(url){
+  var c = _gCuentaOk();
+  if (!url || !c || c.indexOf('@') < 0 || /[?&]authuser=/.test(url)) return url;
+  return url + (url.indexOf('?') < 0 ? '?' : '&') + 'authuser=' + encodeURIComponent(c);
+}
+// La cuenta de Google que dio el permiso (puede no ser la del sistema).
+function _gCuentaReal(tok){
+  return fetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)', { headers: { Authorization: 'Bearer ' + tok } })
+    .then(function(r){ return r.ok ? r.json() : null; })
+    .then(function(j){ return j && j.user && j.user.emailAddress || ''; })
+    .catch(function(){ return ''; });
 }
 function _gFetch(url, opts, reintento){
   return _googleToken().then(function(tok){
@@ -2898,7 +2945,7 @@ function _gFetch(url, opts, reintento){
     o.headers = Object.assign({}, o.headers, { Authorization: 'Bearer ' + tok });
     return fetch(url, o);
   }).then(function(r){
-    if (r.status === 401 && !reintento) { _gTok = null; return _gFetch(url, opts, true); }
+    if (r.status === 401 && !reintento) { _gTok = null; try { sessionStorage.removeItem(G_TOK_CLAVE); } catch (e) {} return _gFetch(url, opts, true); }
     return r;
   });
 }
@@ -2950,7 +2997,7 @@ function _gSubir(nombre, blob){
     return _gFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink', {
       method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + lim }, body: cuerpo
     }).then(function(r){ return r.ok ? r.json() : _gError(r).then(function(e){ throw e; }); });
-  }).then(function(j){ return { id: j.id, url: j.webViewLink }; });
+  }).then(function(j){ return { id: j.id, url: _conCuenta(j.webViewLink) }; });
 }
 // Huella del contenido: md5 del .xlsx (Sheets lo guarda en modo Office, así
 // que es un archivo binario y Drive le calcula el md5); si faltara, la versión.
@@ -3098,7 +3145,7 @@ function _taller(){
   }
   return { nombre: 'Hojas de cálculo de Google', donde: 'Google Drive', boton: 'Abrir en Google',
            subir: _gSubir, bajar: _gBajar,
-           listo: function(){ return !!(_gTok && _gTok.vence > Date.now() + 60000); },
+           listo: function(){ var g = _gTokGuardado(); return !!(g && g.vence > Date.now() + 60000); },
            marca: _gMarca };
 }
 // Carpeta de trabajo: una por obra, para no mezclar proyectos.
@@ -3186,7 +3233,7 @@ function abrirPlanilla(id){
   // Ya hay una copia de esta misma versión: se abre esa, sin subir de nuevo.
   // Lo que se haya editado ahí vuelve igual al regresar.
   if (_copiaMia(d) && d.edUrl && d.edMarca && d.edVerSis === (d.ver || 1)) {
-    window.open(d.edUrl, '_blank', 'noopener');
+    window.open((d.edProv || 'google') === 'google' ? _conCuenta(d.edUrl) : d.edUrl, '_blank', 'noopener');
     aviso('Abriendo en ' + T.nombre + '. Al volver, los cambios se guardan solos.');
     return;
   }

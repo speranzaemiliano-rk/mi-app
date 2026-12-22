@@ -197,3 +197,8 @@ Si la base tarda más de 8 s, se avisa.
 ## Lista de lo que falta y tope de 1 GB (v20)
 - La ventana de subida/Verificar lista cada archivo que falta o no se puede subir, con su ruta entera, agrupado por motivo (faltan subir, muy pesados con su peso, ruta muy larga, vacíos, otros). Botones «Descargar la lista» (control-documentacion.txt) y «Copiar la lista».
 - Tope por archivo en Storage: 1 GB (`maxMBStorage` 1024 y `storage.rules`). Las reglas de la consola tienen que publicarse con el mismo tope antes que la página, si no Storage rechaza los grandes.
+
+## Google sin elegir cuenta cada vez (v21)
+- `_googleToken` muestra el selector de cuenta sólo la primera vez. Guarda la cuenta que dio el permiso (Drive `about.user.emailAddress`) en localStorage `docu_gCuentaOk`, y después pide el permiso con `prompt: ''` + `login_hint` (la ventanita de Google se abre y cierra sola). Si falla en silencio, borra la marca y la próxima vez vuelve el selector.
+- El permiso (~50 min) se guarda en sessionStorage `docu_gTok`: recargar la pestaña no lo vuelve a pedir.
+- Los links a Hojas de cálculo llevan `authuser=<cuenta>` (`_conCuenta`) para que Google no pregunte con qué cuenta abrir cuando hay varias abiertas.
