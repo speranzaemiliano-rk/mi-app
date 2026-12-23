@@ -207,3 +207,8 @@ Si la base tarda más de 8 s, se avisa.
 - Doble clic (o «Abrir») en un .xlsx/.xls/.csv abre `verPlanilla`: lee el archivo con SheetJS (cdn.sheetjs.com, se carga la primera vez) y lo muestra como tabla, con una solapa por hoja. No pide permisos de Google.
 - Muestra hasta 3000 filas por hoja (achica `!ref` un momento y lo restaura) y avisa si hay más. Los links de celdas quedan sólo si son http(s).
 - «Abrir en Google» (en el visor y en el menú) sigue el camino de antes (`abrirPlanilla`), que es el único que pide permiso.
+
+## Editar en el Excel de la compu (v23)
+- «Editar en Excel de la compu» (visor de planillas y menú, sólo si existe `showDirectoryPicker`: Chrome/Edge de escritorio) guarda la planilla en una carpeta que se elige una vez (handle guardado en IndexedDB `docu_excel/kv/carpeta`; el permiso se vuelve a pedir una vez por sesión).
+- `_vigilados[docId]` guarda el file handle; `_revisarExcels` cada 4 s mira `lastModified`/`size` y, cuando cambió y quedó igual dos vueltas seguidas (Excel guarda en varios pasos), llama a `_guardarVersion(id, f, 'excel-compu')`.
+- Funciona sólo con la pestaña abierta: `beforeunload` avisa mientras haya planillas en uso. Al recargar se deja de mirar (hay que volver a tocar «Editar»). Si ya se está editando, no se vuelve a escribir el archivo.
