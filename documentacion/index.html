@@ -1134,6 +1134,7 @@ function abrirMenu(x, y, it){
     op('Abrir', function(){ abrirDoc(it.id); }, 'Enter');
     if (esExcel(d) && puedeEditar) {
       op(_taller().boton, function(){ abrirPlanilla(it.id); });
+      if (_excelCompuDisponible()) op('Editar en Excel de la compu', function(){ editarEnCompu(it.id); });
       if (_edItem(d)) op('Traer cambios ahora', function(){ traerCambiosAhora(it.id); });
     }
     op('Descargar', function(){ bajarDoc(it.id); });
@@ -1554,7 +1555,7 @@ document.addEventListener('click', function(e){
   aviso('Abrí el sistema en otra pestaña. Ésta sigue subiendo.');
 });
 window.addEventListener('beforeunload', function(e){
-  if (!_subiendo && !_leyendo) return;
+  if (!_subiendo && !_leyendo && !_excelVigilados().length) return;
   e.preventDefault(); e.returnValue = '';
   return '';
 });
@@ -3284,6 +3285,7 @@ function _mostrarPlanilla(id, d, libro, X){
     '<div class="pie">' +
       '<button class="btn" id="mBajar">↓ Descargar</button>' +
       (puedeEditar ? '<button class="btn" id="mEditar">' + esc(_taller().boton) + '</button>' : '') +
+      (puedeEditar && _excelCompuDisponible() ? '<button class="btn" id="mCompu">Editar en Excel de la compu</button>' : '') +
       '<button class="btn pri" id="mCerrar">Cerrar</button>' +
     '</div>', true);
   function pintarHoja(i){
@@ -3314,7 +3316,135 @@ function _mostrarPlanilla(id, d, libro, X){
   });
   document.getElementById('mBajar').onclick = function(){ bajarDoc(id); };
   var be = document.getElementById('mEditar'); if (be) be.onclick = function(){ cerrarModal(); abrirPlanilla(id); };
+  var bc = document.getElementById('mCompu'); if (bc) bc.onclick = function(){ editarEnCompu(id); };
   document.getElementById('mCerrar').onclick = cerrarModal;
+}
+
+/* ── Editar en el Excel de la compu (v23) ──────────────────────────────
+   Con la File System Access API de Chrome/Edge: la planilla se guarda en una
+   carpeta de la compu que se elige UNA vez (queda recordada en IndexedDB),
+   la persona la abre con Excel desde ahí, y esta pestaña mira el archivo
+   cada pocos segundos: cuando Excel guarda, lo sube como versión nueva.
+   El navegador no puede abrir Excel solo ni seguir mirando con la pestaña
+   cerrada; por eso se avisa antes de cerrarla mientras hay planillas en uso. */
+var EXCEL_CADA_MS = 4000;
+var _vigilados = {};     // docId → { handle, nombre, base:{t,tam}, visto:{t,tam}, ocupado }
+var _vigiaT = null;
+function _excelCompuDisponible(){ return typeof window.showDirectoryPicker === 'function'; }
+function _excelVigilados(){ return Object.keys(_vigilados); }
+function _idb(){
+  return new Promise(function(res, rej){
+    var r = indexedDB.open('docu_excel', 1);
+    r.onupgradeneeded = function(){ r.result.createObjectStore('kv'); };
+    r.onsuccess = function(){ res(r.result); };
+    r.onerror = function(){ rej(r.error); };
+  });
+}
+function _idbGet(k){ return _idb().then(function(db2){ return new Promise(function(res){
+  var q = db2.transaction('kv').objectStore('kv').get(k); q.onsuccess = function(){ res(q.result); }; q.onerror = function(){ res(null); }; }); }).catch(function(){ return null; }); }
+function _idbSet(k, v){ return _idb().then(function(db2){ return new Promise(function(res){
+  var t = db2.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = function(){ res(); }; t.onerror = function(){ res(); }; }); }).catch(function(){}); }
+// La carpeta de trabajo: la recordada (pidiendo permiso de nuevo si hace
+// falta, una vez por sesión del navegador) o una nueva.
+function _carpetaExcel(cambiar){
+  return (cambiar ? Promise.resolve(null) : _idbGet('carpeta')).then(function(h){
+    if (h) {
+      return h.queryPermission({ mode: 'readwrite' }).then(function(p){
+        if (p === 'granted') return h;
+        return h.requestPermission({ mode: 'readwrite' }).then(function(p2){ return p2 === 'granted' ? h : null; });
+      }).then(function(ok){ return ok || _elegirCarpetaExcel(); });
+    }
+    return _elegirCarpetaExcel();
+  });
+}
+function _elegirCarpetaExcel(){
+  return window.showDirectoryPicker({ id: 'docu-excel', mode: 'readwrite', startIn: 'documents' }).then(function(h){
+    return _idbSet('carpeta', h).then(function(){ return h; });
+  });
+}
+// Nombre del archivo en la carpeta: el del documento; si otro documento que
+// se está editando ya usa ese nombre, se le agrega un pedacito del id.
+function _nombreEnCompu(id, d){
+  var nom = String(d.nombre || 'planilla.xlsx').replace(/[\\/:*?"<>|]/g, '-');
+  var usado = Object.keys(_vigilados).some(function(k){ return k !== id && _vigilados[k].nombre === nom; });
+  if (!usado) return nom;
+  var i = nom.lastIndexOf('.');
+  return (i > 0 ? nom.slice(0, i) : nom) + ' (' + id.slice(-4) + ')' + (i > 0 ? nom.slice(i) : '');
+}
+function editarEnCompu(id){
+  var d = docs[id]; if (!d) return;
+  if (!puedeEditar) { aviso('Tu rol no puede modificar documentos.'); return; }
+  if (!_excelCompuDisponible()) { aviso('Este navegador no deja guardar en una carpeta de la compu. Usá Chrome o Edge en la computadora.'); return; }
+  // Ya se está editando: no se vuelve a escribir (pisaría lo que Excel tiene
+  // abierto); sólo se recuerda dónde está.
+  if (_vigilados[id]) { _avisoExcelCompu(id, _vigilados[id].carpeta || 'de trabajo', _vigilados[id].nombre); return; }
+  var carpeta = null, nombre = '';
+  _carpetaExcel(false).then(function(h){
+    carpeta = h;
+    aviso('Guardando la planilla en tu compu…');
+    return _leerArchivo(id, d);
+  }).then(function(blob){
+    nombre = _nombreEnCompu(id, d);
+    return carpeta.getFileHandle(nombre, { create: true }).then(function(fh){
+      return fh.createWritable().then(function(w){
+        return w.write(blob).then(function(){ return w.close(); });
+      }).then(function(){ return fh.getFile(); }).then(function(f){
+        _vigilados[id] = { handle: fh, nombre: nombre, carpeta: carpeta.name, base: { t: f.lastModified, tam: f.size }, visto: null, ocupado: false, guardadas: 0 };
+        _arrancarVigia();
+        _avisoExcelCompu(id, carpeta.name, nombre);
+      });
+    });
+  }).catch(function(e){
+    if (e && e.name === 'AbortError') return;      // cerró el selector de carpeta
+    alert('No se pudo guardar la planilla en la compu.\n\n' + ((e && e.message) || e));
+  });
+}
+function _avisoExcelCompu(id, carpeta, nombre){
+  modal('<h3>Abrila con Excel</h3>' +
+    '<div class="sub">' + esc(nombre) + '</div>' +
+    '<ol style="color:var(--ink2);font-size:13px;line-height:1.7;padding-left:19px;margin:0">' +
+      '<li>La planilla quedó en tu compu, en la carpeta <b>' + esc(carpeta) + '</b>.</li>' +
+      '<li>Abrila desde esa carpeta con doble clic: se abre en Excel.</li>' +
+      '<li>Cada vez que guardes en Excel, vuelve sola acá como <b>versión nueva</b>. La anterior no se pierde.</li>' +
+      '<li>Dejá esta pestaña abierta mientras la editás.</li>' +
+    '</ol>' +
+    '<div class="pie">' +
+      '<button class="btn" id="xcCambiar">Usar otra carpeta</button>' +
+      '<button class="btn pri" id="xcOk">Entendido</button>' +
+    '</div>');
+  document.getElementById('xcOk').onclick = cerrarModal;
+  document.getElementById('xcCambiar').onclick = function(){
+    _elegirCarpetaExcel().then(function(){ dejarDeVigilar(id); cerrarModal(); editarEnCompu(id); })
+      .catch(function(e){ if (!e || e.name !== 'AbortError') alert((e && e.message) || e); });
+  };
+}
+function dejarDeVigilar(id){
+  delete _vigilados[id];
+  if (!_excelVigilados().length && _vigiaT) { clearInterval(_vigiaT); _vigiaT = null; }
+}
+function _arrancarVigia(){
+  if (!_vigiaT) _vigiaT = setInterval(_revisarExcels, EXCEL_CADA_MS);
+}
+// Excel guarda en varios pasos (archivo temporal y renombrar): se sube recién
+// cuando el archivo cambió y quedó igual entre dos revisiones seguidas.
+function _revisarExcels(){
+  _excelVigilados().forEach(function(id){
+    var v = _vigilados[id];
+    if (!v || v.ocupado || !docs[id]) return;
+    v.handle.getFile().then(function(f){
+      var ahora = { t: f.lastModified, tam: f.size };
+      var cambio = ahora.t !== v.base.t || ahora.tam !== v.base.tam;
+      if (!cambio || !f.size) { v.visto = null; return; }
+      if (!v.visto || v.visto.t !== ahora.t || v.visto.tam !== ahora.tam) { v.visto = ahora; return; }
+      v.ocupado = true;
+      return _guardarVersion(id, f, 'excel-compu').then(function(ver){
+        v.base = ahora; v.visto = null; v.guardadas++;
+        aviso('Guardado: «' + (docs[id] ? docs[id].nombre : v.nombre) + '» ahora es la versión ' + ver + '.');
+      }).catch(function(e){
+        aviso('No se pudo guardar la versión nueva: ' + ((e && e.message) || e) + '. Vuelvo a intentar.');
+      }).then(function(){ v.ocupado = false; });
+    }).catch(function(){ /* Excel lo está escribiendo: la próxima vuelta */ });
+  });
 }
 
 function abrirPlanilla(id){
