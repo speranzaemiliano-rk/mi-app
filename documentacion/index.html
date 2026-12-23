@@ -213,6 +213,14 @@ tr.it2.dropin td{background:var(--accPale)!important}
 #modal .err{color:var(--bad);font-size:12.5px;margin-top:10px;min-height:17px}
 #visor{width:100%;height:68vh;border:1px solid var(--line);border-radius:var(--r);background:#fff}
 #visorImg{max-width:100%;max-height:68vh;display:block;margin:0 auto}
+/* Visor de planillas (v22): se ven adentro del sistema, sin Google. */
+#hojas{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px}
+#hojas button{border:1px solid var(--line2);background:var(--card);border-radius:var(--r);padding:4px 10px;font-size:12.5px;color:var(--ink2)}
+#hojas button.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+#visorXls{height:62vh;overflow:auto;border:1px solid var(--line);border-radius:var(--r);background:#fff}
+#visorXls table{border-collapse:collapse;font-size:12.5px}
+#visorXls td{border:1px solid #E3E3DE;padding:3px 7px;white-space:nowrap;background:#fff!important;color:#1D1D1B}
+#visorXls tr:first-child td{background:#F3F3F0!important;font-weight:600}
 .info{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:13px;margin:4px 0 6px}
 .info dt{color:var(--ink3)}
 .info dd{margin:0;word-break:break-word}
@@ -2377,7 +2385,9 @@ function abrirDoc(id){
     // Excel, Word y compañía no se pueden mostrar en el navegador. Si es una
     // planilla y la persona puede editar, el camino útil es Excel para la web;
     // el resto se baja.
-    if (esExcel(d) && puedeEditar) abrirPlanilla(id);
+    // v22: las planillas se ven adentro del sistema, sin Google ni permisos.
+    // Para modificarlas está «Editar en Google» en el mismo visor.
+    if (esExcel(d)) verPlanilla(id);
     else bajarDoc(id);
     return;
   }
@@ -3226,6 +3236,87 @@ function _copiaMia(d){
   return !!(d && _edItem(d) && d.edPor === mail &&
             (d.edProv || 'microsoft') === (CFG.editor || 'google'));
 }
+/* ── Visor de planillas (v22) ──────────────────────────────────────────
+   Lee el .xlsx/.xls/.csv con SheetJS (se carga sólo la primera vez que se
+   abre una planilla) y lo muestra como tabla, hoja por hoja. No pasa por
+   Google ni pide permisos. Sólo mira: para editar está «Editar en Google». */
+var SHEETJS_URL = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
+var VISOR_MAX_FILAS = 3000;
+var _sheetjs = null;
+function _cargarSheetJS(){
+  if (window.XLSX) return Promise.resolve(window.XLSX);
+  if (_sheetjs) return _sheetjs;
+  _sheetjs = new Promise(function(res, rej){
+    var sc = document.createElement('script');
+    sc.src = SHEETJS_URL; sc.async = true;
+    sc.onload = function(){ window.XLSX ? res(window.XLSX) : rej(new Error('No cargó el lector de planillas.')); };
+    sc.onerror = function(){ _sheetjs = null; rej(new Error('No se pudo cargar el lector de planillas. Revisá la conexión.')); };
+    document.head.appendChild(sc);
+  });
+  return _sheetjs;
+}
+function verPlanilla(id){
+  var d = docs[id]; if (!d) return;
+  aviso('Abriendo…');
+  Promise.all([_leerArchivo(id, d), _cargarSheetJS()]).then(function(r){
+    var blob = r[0], X = r[1];
+    return blob.arrayBuffer().then(function(buf){
+      return X.read(new Uint8Array(buf), { type: 'array', cellDates: true });
+    }).then(function(libro){ _mostrarPlanilla(id, d, libro, X); });
+  }).catch(function(e){
+    modal('<h3>No se pudo mostrar la planilla</h3><div class="sub">' + esc(d.nombre) + '</div>' +
+      '<p style="font-size:13px;color:var(--ink2)">' + esc((e && e.message) || String(e)) + '</p>' +
+      '<div class="pie"><button class="btn" id="mBajar">↓ Descargar</button>' +
+      (puedeEditar ? '<button class="btn" id="mEditar">' + esc(_taller().boton) + '</button>' : '') +
+      '<button class="btn pri" id="mCerrar">Cerrar</button></div>');
+    document.getElementById('mBajar').onclick = function(){ bajarDoc(id); };
+    var be = document.getElementById('mEditar'); if (be) be.onclick = function(){ cerrarModal(); abrirPlanilla(id); };
+    document.getElementById('mCerrar').onclick = cerrarModal;
+  });
+}
+function _mostrarPlanilla(id, d, libro, X){
+  var hojas = libro.SheetNames || [];
+  modal('<h3>' + esc(d.nombre) + '</h3>' +
+    '<div class="sub">' + esc([d.etiqueta, peso(d.tam), 'subido el ' + fecha(d.creado), d.porMail].filter(Boolean).join(' · ')) + '</div>' +
+    (hojas.length > 1 ? '<div id="hojas">' + hojas.map(function(h, i){
+      return '<button data-hoja="' + i + '"' + (i ? '' : ' class="on"') + '>' + esc(h) + '</button>'; }).join('') + '</div>' : '') +
+    '<div id="visorXls"></div><div id="visorNota" style="font-size:12px;color:var(--ink3);margin-top:6px"></div>' +
+    '<div class="pie">' +
+      '<button class="btn" id="mBajar">↓ Descargar</button>' +
+      (puedeEditar ? '<button class="btn" id="mEditar">' + esc(_taller().boton) + '</button>' : '') +
+      '<button class="btn pri" id="mCerrar">Cerrar</button>' +
+    '</div>', true);
+  function pintarHoja(i){
+    var ws = libro.Sheets[hojas[i]], caja = document.getElementById('visorXls'), nota = document.getElementById('visorNota');
+    if (!ws || !ws['!ref']) { caja.innerHTML = '<div class="vacio" style="padding:30px">Esta hoja está vacía.</div>'; nota.textContent = ''; return; }
+    var refOrig = ws['!ref'], rango = X.utils.decode_range(refOrig), total = rango.e.r - rango.s.r + 1;
+    // Una hoja enorme se muestra recortada: se achica el rango un momento
+    // para armar la tabla y después se deja como estaba.
+    if (total > VISOR_MAX_FILAS) {
+      ws['!ref'] = X.utils.encode_range({ s: rango.s, e: { r: rango.s.r + VISOR_MAX_FILAS - 1, c: rango.e.c } });
+      nota.textContent = 'Se ven las primeras ' + VISOR_MAX_FILAS + ' filas de ' + total + '. Para verla entera, descargala o abrila en Google.';
+    } else nota.textContent = '';
+    try { caja.innerHTML = X.utils.sheet_to_html(ws, { header: '', footer: '' }); }
+    finally { ws['!ref'] = refOrig; }
+    // Los links de las celdas: sólo http(s), y en otra pestaña.
+    [].forEach.call(caja.querySelectorAll('a'), function(l){
+      if (!/^https?:/i.test(l.getAttribute('href') || '')) l.removeAttribute('href');
+      else { l.target = '_blank'; l.rel = 'noopener'; }
+    });
+    caja.scrollTop = 0; caja.scrollLeft = 0;
+  }
+  pintarHoja(0);
+  [].forEach.call(document.querySelectorAll('#hojas button'), function(b){
+    b.onclick = function(){
+      [].forEach.call(document.querySelectorAll('#hojas button'), function(x){ x.classList.remove('on'); });
+      b.classList.add('on'); pintarHoja(+b.getAttribute('data-hoja'));
+    };
+  });
+  document.getElementById('mBajar').onclick = function(){ bajarDoc(id); };
+  var be = document.getElementById('mEditar'); if (be) be.onclick = function(){ cerrarModal(); abrirPlanilla(id); };
+  document.getElementById('mCerrar').onclick = cerrarModal;
+}
+
 function abrirPlanilla(id){
   var d = docs[id]; if (!d) return;
   if (!puedeEditar) { bajarDoc(id); return; }

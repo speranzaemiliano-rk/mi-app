@@ -202,3 +202,8 @@ Si la base tarda más de 8 s, se avisa.
 - `_googleToken` muestra el selector de cuenta sólo la primera vez. Guarda la cuenta que dio el permiso (Drive `about.user.emailAddress`) en localStorage `docu_gCuentaOk`, y después pide el permiso con `prompt: ''` + `login_hint` (la ventanita de Google se abre y cierra sola). Si falla en silencio, borra la marca y la próxima vez vuelve el selector.
 - El permiso (~50 min) se guarda en sessionStorage `docu_gTok`: recargar la pestaña no lo vuelve a pedir.
 - Los links a Hojas de cálculo llevan `authuser=<cuenta>` (`_conCuenta`) para que Google no pregunte con qué cuenta abrir cuando hay varias abiertas.
+
+## Planillas: se ven adentro, sin Google (v22)
+- Doble clic (o «Abrir») en un .xlsx/.xls/.csv abre `verPlanilla`: lee el archivo con SheetJS (cdn.sheetjs.com, se carga la primera vez) y lo muestra como tabla, con una solapa por hoja. No pide permisos de Google.
+- Muestra hasta 3000 filas por hoja (achica `!ref` un momento y lo restaura) y avisa si hay más. Los links de celdas quedan sólo si son http(s).
+- «Abrir en Google» (en el visor y en el menú) sigue el camino de antes (`abrirPlanilla`), que es el único que pide permiso.
