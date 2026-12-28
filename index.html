@@ -4149,7 +4149,7 @@
             </div>
             <div id="atajosModulos"></div>
             <button class="btn-logout" onclick="cerrarSesion()">Cerrar sesión</button>
-            <div id="appVersion" style="margin-top:8px;font-size:11px;color:var(--text-3);text-align:center;letter-spacing:.3px;">v609</div>
+            <div id="appVersion" style="margin-top:8px;font-size:11px;color:var(--text-3);text-align:center;letter-spacing:.3px;">v610</div>
         </div>
     </nav>
 
@@ -5136,6 +5136,7 @@
                           <button class="btn btn-outline btn-sm" onclick="reflejarEmitidosEnIngresos('ingreso')" title="Reflejar en la caja como INGRESO todos los comprobantes que quedaron sin afectar caja">⬆️💰 Reflejar todos como ingreso</button>
                           <button class="btn btn-outline btn-sm" onclick="reflejarEmitidosEnIngresos('egreso')" title="Reflejar en la caja como EGRESO todos los comprobantes que quedaron sin afectar caja">⬇️💰 …como egreso</button>
                           <button class="btn btn-outline btn-sm" id="btnEntregaDoc" onclick="abrirEntregaDoc()" title="Recibo SIN dinero: deja firmado que entregaste escrituras, boletos, planos u otra documentación">📑 Recibo de entrega de documentación</button>
+                          <button class="btn btn-outline btn-sm" id="btnRendicion" onclick="abrirRendicion()" title="Comprobante no fiscal para que el administrador firme que recibe los fondos de administración y reserva cobrados en las posesiones">🏛️ Rendición de fondos</button>
                           <button class="btn btn-primary btn-sm" id="btnEmitirComprobante" onclick="abrirModalEmitir(null,'recibo')">＋ Emitir recibo</button>
                         </div>
                     </div>
@@ -5146,6 +5147,7 @@
                             <option value="recibo">Recibos</option>
                             <option value="factura">Documentos tipo factura</option>
                             <option value="entrega">Entregas de documentación (sin dinero)</option>
+                            <option value="rendicion">Rendiciones de fondos</option>
                         </select>
                     </div>
                     <div class="table-wrap">
@@ -5164,6 +5166,13 @@
                             <tbody id="emitidosBody"><tr><td colspan="7" class="empty-msg">No hay comprobantes emitidos.</td></tr></tbody>
                         </table>
                     </div>
+                </div>
+                <div class="table-card" id="seccionRendiciones" style="margin-top:16px;">
+                    <div class="table-card-head">
+                        <h3>🏛️ Rendiciones de fondos al administrador <span id="rendCont" style="font-weight:400;color:var(--text-3);font-size:12px;"></span> <span style="font-weight:400;color:var(--text-3);font-size:12px;">(administración y reserva)</span></h3>
+                    </div>
+                    <div id="rendPendiente" style="padding:10px 16px;font-size:13px;"></div>
+                    <div id="rendLista"><div class="empty-msg" style="padding:14px;">Todavía no hay rendiciones.</div></div>
                 </div>
                 <div class="table-card" id="seccionEntregasDoc" style="margin-top:16px;">
                     <div class="table-card-head">
@@ -11545,6 +11554,7 @@
     }
     function editarMovBanco(igIdx) {
         var m = ingGeneral[igIdx]; if (!m) return;
+        if (_rendMovBloqueado(m)) return;
         if (typeof _cajaOculto === 'function' && _cajaOculto(m)) { alert('Este movimiento es confidencial. Solo el Super Usuario puede verlo o editarlo.'); return; }
         _movBancoEditIdx = igIdx;
         _movBancoTipo = m.esEgreso ? 'salida' : 'entrada';
@@ -11566,6 +11576,7 @@
     }
     function borrarMovBanco(igIdx) {
         var m = ingGeneral[igIdx]; if (!m) return;
+        if (_rendMovBloqueado(m)) return;
         if (!confirm('¿Borrar el movimiento "' + (m.origen||m.tipo||'') + '" por $' + (m.monto||0).toLocaleString('es-AR',{minimumFractionDigits:2,maximumFractionDigits:2}) + '?')) return;
         ingGeneral.splice(igIdx, 1);
         persistirIngGeneral();
@@ -18440,7 +18451,7 @@
     // APP_VER es literal: dice qué index.html tenés cargado AHORA (no lo que hay en el servidor).
     // Al arrancar se compara contra el CACHE de sw.js pedido sin caché; si el servidor tiene una
     // versión más nueva, el pie del menú lo avisa en rojo. Bumpear junto con sw.js.
-    var APP_VER = 'v609';
+    var APP_VER = 'v610';
     function _verChequear() {
         var el = document.getElementById('appVersion');
         if (!el) return;
@@ -19012,7 +19023,7 @@
 
     function aplicarPermisos() {
         const show = puedeEditar ? '' : 'none';
-        ['btnAgregar','btnPagar','btnImportar','btnGuardar','exchangeInputGroup','btnAgregarProv','btnAgregarFact','btnCargarCompProv','btnCargarCompSidebar','btnUnificarProv','btnLeerPresup','btnPresupExcel','fxFormCard','btnEntregaDoc','btnCufEdificio'].forEach(id => {
+        ['btnAgregar','btnPagar','btnImportar','btnGuardar','exchangeInputGroup','btnAgregarProv','btnAgregarFact','btnCargarCompProv','btnCargarCompSidebar','btnUnificarProv','btnLeerPresup','btnPresupExcel','fxFormCard','btnEntregaDoc','btnRendicion','btnCufEdificio'].forEach(id => {
             const el = document.getElementById(id); if (el) el.style.display = show;
         });
         document.getElementById('badgeSoloLectura').style.display = puedeEditar ? 'none' : 'flex';
@@ -19467,6 +19478,7 @@
                     } else {
                         i = ingGeneral.findIndex(function(ig){ return ig.fecha===D.fecha && ig.origen===D.origen && Number(ig.monto)===Number(D.monto); });
                     }
+                    if (i !== -1 && _rendMovBloqueado(ingGeneral[i])) break;
                     if (i !== -1) { ingGeneral.splice(i, 1); persistirIngGeneral(); deleted = true; } break;
                 }
                 case 'servicio': {
@@ -25686,13 +25698,14 @@
         const totalPagadoPres = datos.reduce((s, i) => s + _presupPagadoPropio(i), 0);
         // Todo lo demás se lleva POR MONEDA: lo pagado de un comprobante en USD está en dólares y no puede sumarse a los
         // pesos (antes el total en pesos lo incluía y el total en USD lo volvía a convertir con el tipo de cambio).
-        const pagFact = _tmNuevo(), pagDocs = _tmNuevo(), egrCaja = _tmNuevo();
+        const pagFact = _tmNuevo(), pagDocs = _tmNuevo(), egrCaja = _tmNuevo(), rendTerc = _tmNuevo();
         facturas.forEach(f => _tmSumar(pagFact, _monDe(f), f.pagado || 0));
         (documentos||[]).forEach(d => _tmSumar(pagDocs, _monDe(d), d.pagado || 0));
         // Egresos de Caja/Banco: manuales + los que genera "Emitir Comprobante" con Afecta caja = Sí / Egreso
         ingGeneral.forEach(ig => {
             const esEgr = ig.esEgreso || ig.tipo === 'mov_egreso_caja' || ig.tipo === 'mov_banco_salida';
-            if (esEgr) _tmSumar(egrCaja, _monDe(ig), ig.monto || 0);
+            // La rendición de fondos al administrador es plata de las unidades, no un gasto: se muestra aparte y no suma (la caja sí baja).
+            if (esEgr) _tmSumar(ig.fondoTerceros ? rendTerc : egrCaja, _monDe(ig), ig.monto || 0);
         });
         const totalEgresos = _tmNuevo();
         totalEgresos.ARS = totalPagadoPres + pagFact.ARS + pagDocs.ARS + egrCaja.ARS;
@@ -25710,6 +25723,7 @@
         if (elS1) elS1.textContent = _tmHayUSD(totalEgresos)
             ? 'Suma de los pagos en pesos · además se pagaron ' + _fmtMonto(totalEgresos.USD, 'USD') + ' en comprobantes en dólares (aparte, no se suman)'
             : 'Suma de todos los pagos realizados';
+        if (elS1 && (rendTerc.ARS > 0 || rendTerc.USD > 0)) elS1.textContent += ' · sin contar los fondos rendidos al administrador: ' + ['ARS', 'USD'].filter(m => rendTerc[m] > 0).map(m => _fmtMonto(rendTerc[m], m)).join(' y ');
         if (elS2) elS2.textContent = _tmHayUSD(totalEgresos)
             ? 'Total en pesos al tipo de cambio actual · sin los ' + _fmtMonto(totalEgresos.USD, 'USD') + ' pagados en dólares'
             : 'Al tipo de cambio actual';
@@ -25744,6 +25758,10 @@
             if (!provMap[key]) provMap[key] = nuevoProv();
             provMap[key].otros += egrCaja.ARS;
             provMap[key].usdOtros += egrCaja.USD;
+        }
+        if (rendTerc.ARS > 0 || rendTerc.USD > 0) {
+            const v = provMap['Fondos rendidos al administrador (no suma como gasto)'] = nuevoProv();
+            v.otros = rendTerc.ARS; v.usdOtros = rendTerc.USD;
         }
         tbody.innerHTML = '';
         const provs = Object.keys(provMap).sort();
@@ -26855,6 +26873,9 @@
     // Recibos de entrega de documentación (sin dinero): colección propia, ver el bloque «RECIBO DE ENTREGA DE DOCUMENTACIÓN».
     let entregasDoc = [];
     var REF_ENTREGAS_DOC = null;
+    // Rendiciones de fondos de administración y reserva: colección propia, ver el bloque «RENDICIÓN DE FONDOS AL ADMINISTRADOR».
+    let rendicionesFondos = [], _rendCargadas = false;
+    var REF_RENDICIONES = null;
     // Sin .catch: quien guarda decide qué avisar (así no salen dos carteles ni queda un rechazo sin atender).
     function persistirEntregasDoc() { return _colPersist('entregasDoc', REF_ENTREGAS_DOC, entregasDoc); }
     // Devuelve true si la base confirmó el guardado y false si falló (el aviso ya se mostró): quien necesite saberlo lo espera.
@@ -27085,6 +27106,9 @@
             + '<button onclick="document.getElementById(\'modalGenerico\').remove(); mostrarTab(\'DocumentosEmitidos\'); abrirModalEmitir(null, \'ingreso\');" style="' + btn + '">'
             + '<strong style="font-size:14px;">📄 Comprobante no oficial</strong>'
             + '<span style="font-size:12px;color:var(--text-2,#888);">Recibo o Comprobante X interno (no fiscal).</span></button>'
+            + (_rendPuede() ? '<button onclick="document.getElementById(\'modalGenerico\').remove(); mostrarTab(\'DocumentosEmitidos\'); abrirRendicion();" style="' + btn + '">'
+            + '<strong style="font-size:14px;">🏛️ Rendición de fondos al administrador</strong>'
+            + '<span style="font-size:12px;color:var(--text-2,#888);">Fondos de administración y reserva cobrados en las posesiones (no fiscal).</span></button>' : '')
             + '</div>';
         abrirModalGenerico('Emitir Comprobante — ¿qué tipo?', html);
     }
@@ -27491,7 +27515,10 @@
         // Los recibos de entrega de documentación (sin dinero) comparten buscador y filtro de tipo: «Entregas de documentación» muestra
         // sólo ellos, «Recibos» / «Documentos tipo factura» los esconden y «Todos» deja las dos listas.
         var _tw = tbody.closest ? tbody.closest('.table-wrap') : null, _cardEd = document.getElementById('seccionEntregasDoc');
-        if (_tw) _tw.style.display = (ftipo === 'entrega') ? 'none' : '';
+        if (_tw) _tw.style.display = (ftipo === 'entrega' || ftipo === 'rendicion') ? 'none' : '';
+        var _cardRf = document.getElementById('seccionRendiciones');   // las rendiciones de fondos se filtran igual que las entregas
+        if (_cardRf) _cardRf.style.display = (ftipo && ftipo !== 'rendicion') ? 'none' : '';
+        renderRendiciones();
         if (_cardEd) _cardEd.style.display = (ftipo && ftipo !== 'entrega') ? 'none' : '';
         if (typeof renderEntregasDoc === 'function') renderEntregasDoc();
         var list = (comprobantesEmitidos || []).filter(function(e){
@@ -29324,6 +29351,8 @@
         REF_METROS      = db.ref(base + '/metrosCanje');
         REF_EMITIDOS    = db.ref(base + '/comprobantesEmitidos');
         REF_ENTREGAS_DOC = db.ref(base + '/entregasDoc');
+        REF_RENDICIONES = db.ref(base + '/rendicionesFondos');
+        rendicionesFondos = []; _rendCargadas = false;   // por proyecto: hasta que lleguen las de éste no se puede emitir (se rendiría dos veces)
         REF_REMUN       = db.ref(base + '/remuneraciones');
         REF_CONC_UF     = db.ref(base + '/conceptosUF');   // qué retenciones/fondos/recuperos aplican por defecto en este edificio
         // El edificio es POR PROYECTO: al apuntar a otro, lo del anterior no vale hasta que llegue el nuevo (v596: se arrastraba en homeCambiarProyecto, onboarding y initEmpresas).
@@ -29474,12 +29503,13 @@
         _cargarConListener(REF_VENTAS,      function(v) { ventas     = v; renderVentas(); }, 'ventas');
         _cargarConListener(REF_ALQUILERES,  function(v) { alquileres = v; renderAlquileres(); if (typeof _hKPIs === 'function' && document.getElementById('kpiSaldoV')) _hKPIs(); }, 'alquileres');
         _cargarConListener(REF_SERVICIOS,   function(v) { servicios  = v; renderServicios(); if (typeof _hKPIs === 'function' && document.getElementById('kpiSaldoV')) _hKPIs(); }, 'servicios');
-        _cargarConListener(REF_ING_GENERAL, function(v) { ingGeneral = v; renderIngGeneral(); if (typeof _hKPIs === 'function' && document.getElementById('kpiSaldoV')) _hKPIs(); }, 'ingGeneral');
+        _cargarConListener(REF_ING_GENERAL, function(v) { ingGeneral = v; renderIngGeneral(); renderRendiciones(); if (typeof _hKPIs === 'function' && document.getElementById('kpiSaldoV')) _hKPIs(); }, 'ingGeneral');
         _cargarConListener(REF_DESARROLLOS, function(v) { desarrollos = v; if (typeof renderDesarrollos==='function') renderDesarrollos(); if (typeof renderAportantes==='function') renderAportantes(); }, 'desarrollos');
         _cargarConListener(REF_APORTANTES,  function(v) { aportantes  = v; if (typeof renderAportantes==='function') renderAportantes(); }, 'aportantes');
         _cargarConListener(REF_METROS,      function(v) { metrosCanje = v; if (typeof renderMetros==='function') renderMetros(); }, 'metrosCanje');
         _cargarConListener(REF_EMITIDOS,    function(v) { comprobantesEmitidos = v; _emitidosCargados = true; if (typeof renderEmitidos==='function') renderEmitidos(); _presupFichaRefrescar(); if (_tabActivo==='Documentos' && typeof renderDocumentos==='function') renderDocumentos(); var _mA=document.getElementById('modalFacturasARCA'); if (_mA && _mA.classList.contains('active') && typeof renderFacturasARCA==='function') renderFacturasARCA(); }, 'emitidos');
         _cargarConListener(REF_ENTREGAS_DOC, function(v) { entregasDoc = v; if (typeof renderEntregasDoc==='function') renderEntregasDoc(); }, 'entregasDoc');
+        _cargarConListener(REF_RENDICIONES, function(v) { rendicionesFondos = v; _rendCargadas = true; renderRendiciones(); });   // sin _colPersist: cada escritura es una transacción o un update puntual
         _cargarConListener(REF_REMUN,       function(v) { remuneraciones = v; if (typeof renderRemuneraciones==='function') renderRemuneraciones(); }, 'remuneraciones');
         if (REF_CONC_UF) {
             var _cufPath = REF_CONC_UF.toString();
@@ -41149,6 +41179,420 @@
         _imprimirDocHTML(html);
     }
 
+    // ═══════════════ RENDICIÓN DE FONDOS AL ADMINISTRADOR (v610) — fondo de administración y fondo de reserva ═══════════════
+    // Al entregar una posesión se cobran esos dos fondos «por cuenta y orden» de la administración: la plata es de las unidades funcionales, no de la
+    // empresa. La rendición es un comprobante NO fiscal con el detalle por unidad, lo firma el administrador y esa plata sale de la caja.
+    // No hay una carga aparte: los fondos salen de los COBROS que ya están (`_rendCobros`): movimientos de Ingresos Generales / Caja cuya referencia u
+    // origen dice «Fondo de administración» o «Fondo de reserva» y recibos emitidos de conceptos de una unidad (adm / res) que entraron a caja.
+    // Colección propia por proyecto, `rendicionesFondos/<id>` (NO `comprobantesEmitidos`, cuyos ~37 consumidores la tomarían por un recibo más):
+    //   { id:'REND-…', nro:'RF-0001', fecha, administrador, adminDoc, moneda, items:[{key,k,uf,nombre,monto,fecha,nro}], totAdm, totRes, total, obs,
+    //     estado:'pendiente' (falta la firma, la plata no salió) | 'entregada' (con su egreso) | 'anulada', fechaEntrega, tipoAB, cuentaId, movId, adjunto* }
+    // `key` identifica al cobro ('ig:<id>' o 'em:<id>:<k>'): mientras esté en una rendición no anulada no se puede volver a rendir. El alta es UNA
+    // transacción sobre la colección (numera y verifica que nadie haya rendido esos cobros), y el egreso tiene id fijo (`rendmov_<id>`) y se escribe
+    // junto con el estado en un solo update: apretar dos veces, o dos personas a la vez, no lo duplica. Las anuladas quedan (el número no se reutiliza).
+    // El egreso lleva `rendicionId` y `fondoTerceros:true`: baja la caja como cualquiera, pero en Resumen Egresos va aparte y no suma como gasto.
+    var REND_FONDOS = [{ k: 'adm', nombre: 'Fondo de administración' }, { k: 'res', nombre: 'Fondo de reserva' }];
+    var _rendM = null, _rendOcupado = false, _rendFirmaId = '', _rendAdjId = '';
+    function _rendPuede() { return typeof puedeEditar === 'undefined' || puedeEditar; }
+    function _rendBuscar(id) { return id ? (rendicionesFondos || []).find(function(r) { return r && r.id === id; }) : null; }
+    function _rendItems(r) { var l = r && r.items; return !l ? [] : (Array.isArray(l) ? l : Object.values(l)).filter(Boolean); }
+    function _rendNorm(s) { return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, ''); }
+    // Qué fondo nombra un texto: 'adm' | 'res' | 'amb' (los dos en el mismo texto) | ''. Pide la palabra «fondo» pegada: «Reserva UF 302» es una seña
+    // y «por cuenta y orden Administración…» acompaña también a los cobros de alhajamiento.
+    function _rendFondoDe(txt) {
+        var t = _rendNorm(txt), F = '\\bf(?:on)?dos?\\.?\\s*(?:de\\s+)?(?:la\\s+)?';
+        var union = '\\w*\\.?\\s*(?:y|e|\\+|\\/|,|-)\\s*(?:f(?:on)?dos?\\.?\\s*)?(?:de\\s+)?(?:la\\s+)?';
+        if (new RegExp(F + 'adm' + union + 'res').test(t) || new RegExp(F + 'res' + union + 'adm').test(t)) return 'amb';
+        if (new RegExp(F + 'adm').test(t)) return 'adm';
+        if (new RegExp(F + 'res(?:erva|\\b)').test(t)) return 'res';
+        return '';
+    }
+    // La unidad que nombra un texto: «UF 6A», «701 C6 Juan Pérez», «Ana Gómez 102», «PB». Un año (2026) no es una unidad.
+    function _rendUFde(txt) {
+        var s = String(txt || ''), m = s.match(/\b(?:uf|unidad|depto|dto|departamento)\.?\s*(?:n[°º]\s*)?(\d{1,4}\s?[a-z]?(?![a-z0-9])|pb\s?[a-z0-9]?(?![a-z0-9]))/i);
+        if (m) return m[1].replace(/\s+/g, '').toUpperCase();
+        var re = /(^|[^\d.,\/-])(\d{3,4})(?![\d\/-]|[.,]\d)/g, x;
+        while ((x = re.exec(s))) if (!/^(19|20)\d\d$/.test(x[2])) return x[2];
+        m = s.match(/\b(\d{1,2}[°º]?\s?[A-Z])(?![A-Za-z0-9])/) || s.match(/\b(PB\s?[A-Z0-9]?)(?![A-Za-z0-9])/);
+        return m ? m[1].replace(/[°º\s]+/g, '').toUpperCase() : '';
+    }
+    function _rendNombreDe(origen, uf) {
+        if (_rendFondoDe(origen)) return '';
+        var s = String(origen || '');
+        if (uf) s = s.replace(new RegExp('\\b(?:uf|unidad|depto|dto|departamento)?\\.?\\s*' + uf + '\\b', 'i'), ' ');
+        return s.replace(/\s+/g, ' ').replace(/^[\s,.;:·—-]+|[\s,.;:·—-]+$/g, '');
+    }
+    // Todos los cobros de estos fondos del proyecto, rendidos o no. `mixtos` recibe los que nombran los dos fondos en un solo importe (no se pueden repartir solos).
+    function _rendCobros(mixtos) {
+        var out = [], sa = (typeof esSuperAdmin !== 'undefined' && esSuperAdmin);
+        var sumar = function(c) { if (!(c.monto > 0)) return; if (c.k === 'amb') { if (mixtos) mixtos.push(c); } else out.push(c); };
+        (ingGeneral || []).forEach(function(ig) {
+            if (!ig || !ig.id || _esEgresoIG(ig) || ig.origenEmitidoId || ig.esCambio || ig.prestamoContraparte || _cajaOculto(ig)) return;
+            var k = _rendFondoDe(ig.referencia) || _rendFondoDe(ig.origen) || _rendFondoDe(ig.obs);
+            if (!k) return;
+            var uf = _rendUFde(ig.origen) || _rendUFde(ig.referencia) || _rendUFde(ig.obs);
+            sumar({ key: 'ig:' + ig.id, k: k, uf: uf, nombre: _rendNombreDe(ig.origen, uf), monto: _cufR2(ig.monto), moneda: ig.moneda || 'ARS', fecha: ig.fecha || '', nro: ig.nroCorrelativo || '' });
+        });
+        (comprobantesEmitidos || []).forEach(function(e) {
+            if (!e || !e.id || !e.afectaCaja || e.movTipo === 'egreso' || (e.confidencial && !sa)) return;
+            var base = { uf: String(e.ventaUF || '') || _rendUFde(e.concepto) || _rendUFde(e.clienteDetalle), nombre: e.cliente || '', moneda: e.moneda || 'ARS', fecha: e.fecha || '', nro: e.nro || '' };
+            var lineas = _emitLineasConcepto(e);
+            if (lineas.length) {
+                REND_FONDOS.forEach(function(f) {
+                    var m = lineas.reduce(function(s, l) { return l.k === f.k ? s + (parseFloat(l.monto) || 0) : s; }, 0);
+                    sumar(Object.assign({ key: 'em:' + e.id + ':' + f.k, k: f.k, monto: _cufR2(m) }, base));
+                });
+                return;
+            }
+            var k = _rendFondoDe(e.concepto);
+            if (k) sumar(Object.assign({ key: 'em:' + e.id, k: k, monto: _cufR2(e.total) }, base));
+        });
+        return out;
+    }
+    function _rendTomados() {
+        var t = {};
+        (rendicionesFondos || []).forEach(function(r) { if (r && r.estado !== 'anulada') _rendItems(r).forEach(function(i) { t[i.key] = r; }); });
+        return t;
+    }
+    function _rendPendientes() { var t = _rendTomados(); return _rendCobros().filter(function(c) { return !t[c.key]; }); }
+    function _rendOrdenUF(a, b) { return (a.uf ? 0 : 1) - (b.uf ? 0 : 1) || String(a.uf).localeCompare(String(b.uf), 'es', { numeric: true }) || (a.k < b.k ? -1 : a.k > b.k ? 1 : 0) || String(a.fecha).localeCompare(String(b.fecha)); }
+    function _rendSuma(l, k) { return _cufR2(l.reduce(function(s, c) { return (!k || c.k === k) ? s + (parseFloat(c.monto) || 0) : s; }, 0)); }
+
+    // ── Armar la rendición ───────────────────────────────────────────────────────
+    function abrirRendicion() {
+        if (!_rendPuede()) { alert('No tenés permisos para emitir rendiciones.'); return; }
+        if (!_rendCargadas || !_emitidosCargados) { alert('Todavía se están cargando los comprobantes de este proyecto. Esperá un instante y volvé a intentar.'); return; }
+        var pend = _rendPendientes();
+        if (!pend.length) {
+            alert((_rendCobros().length ? 'No queda nada pendiente: todos los fondos cobrados en este proyecto ya están en una rendición.' : 'En este proyecto no hay cobros de fondos de administración ni de reserva.') +
+                '\n\nLa rendición toma los cobros cuya referencia dice «Fondo de administración» o «Fondo de reserva». Si los cargaste en otro proyecto (por ejemplo, el del consorcio), cambiá de proyecto.');
+            return;
+        }
+        var monedas = pend.reduce(function(l, c) { if (l.indexOf(c.moneda) < 0) l.push(c.moneda); return l; }, []);
+        var ult = (rendicionesFondos || []).filter(function(r) { return r && r.administrador; }).sort(function(a, b) { return String(b.nro).localeCompare(String(a.nro)); })[0] || {};
+        var admins = (rendicionesFondos || []).reduce(function(l, r) { if (r && r.administrador && l.indexOf(r.administrador) < 0) l.push(r.administrador); return l; }, []);
+        document.getElementById('rendMoneda').innerHTML = monedas.sort().map(function(m) { return '<option value="' + escHtml(m) + '">' + (m === 'USD' ? 'Dólares' : 'Pesos') + '</option>'; }).join('');
+        document.getElementById('rendMonedaWrap').style.display = monedas.length > 1 ? '' : 'none';
+        document.getElementById('rendFecha').value = _hoyLocalISO();
+        document.getElementById('rendAdmin').value = ult.administrador || '';
+        document.getElementById('rendAdminDoc').value = ult.adminDoc || '';
+        document.getElementById('rendAdminList').innerHTML = admins.map(function(n) { return '<option value="' + escHtml(n) + '">'; }).join('');
+        document.getElementById('rendObs').value = '';
+        document.getElementById('rendAlFirmar').checked = true;
+        document.getElementById('rendMedio').value = 'B';
+        document.getElementById('rendFaltan').innerHTML = '';
+        _rendM = { sel: {}, uf: {} };
+        rendMonedaCambio();
+        document.getElementById('modalRendicion').classList.add('active');
+        _rendPintarFaltan();
+    }
+    function cerrarRendicion() {
+        if (_rendOcupado) { alert('Se está guardando la rendición: esperá a que termine.'); return; }
+        document.getElementById('modalRendicion').classList.remove('active'); _rendM = null;
+    }
+    // Arranca con todo lo pendiente tildado, menos un segundo cobro del mismo fondo y la misma unidad (suele ser un recibo cargado dos veces).
+    function rendMonedaCambio() {
+        if (!_rendM) return;
+        var mon = document.getElementById('rendMoneda').value, visto = {};
+        _rendM.cobros = _rendPendientes().filter(function(c) { return c.moneda === mon; }).sort(_rendOrdenUF);
+        var ya = {};
+        _rendCobros().forEach(function(c) { if (c.uf && c.moneda === mon) (ya[c.uf + '|' + c.k] = ya[c.uf + '|' + c.k] || []).push(c.key); });
+        _rendM.sel = {}; _rendM.rep = {};
+        _rendM.cobros.forEach(function(c) {
+            var g = c.uf + '|' + c.k, todos = c.uf ? ya[g] : [];
+            if (todos.length > 1) _rendM.rep[c.key] = 1;
+            // Si el otro cobro de ese fondo ya se rindió, éste tampoco se tilda solo.
+            var otroRendido = todos.some(function(k) { return k !== c.key && !_rendM.cobros.some(function(x) { return x.key === k; }); });
+            _rendM.sel[c.key] = !(c.uf && (visto[g] || otroRendido)); visto[g] = 1;
+        });
+        rendMedioCambio(); _rendPintar();
+    }
+    function _rendGrupos(lista) {
+        var gr = [], idx = {};
+        lista.forEach(function(c) {
+            var id = c.uf || ('?' + c.key);
+            if (!idx[id]) { idx[id] = { id: id, uf: c.uf, nombre: '', cobros: [] }; gr.push(idx[id]); }
+            idx[id].cobros.push(c); if (!idx[id].nombre) idx[id].nombre = c.nombre || '';
+        });
+        return gr;
+    }
+    function _rendPintar() {
+        var mon = document.getElementById('rendMoneda').value;
+        document.getElementById('rendFilas').innerHTML = _rendGrupos(_rendM.cobros).map(function(g) {
+            var celda = function(k) {
+                var l = g.cobros.filter(function(c) { return c.k === k; });
+                return l.length ? l.map(function(c) {
+                    return '<label style="display:flex;gap:6px;align-items:flex-start;justify-content:flex-end;font-weight:400;margin:0;cursor:pointer;"><span style="text-align:right;">' + escHtml(emitFmt(c.monto, mon)) +
+                        '<br><small style="color:var(--text-3);font-size:10px;">' + (c.fecha ? formatearFecha(c.fecha) : 'sin fecha') + (c.nro ? ' · ' + escHtml(String(c.nro).split('-').slice(-2).join('-')) : '') + '</small>' +
+                        (_rendM.rep[c.key] ? '<br><small style="color:var(--warn);font-size:10px;">⚠️ hay más de un cobro de este fondo</small>' : '') + '</span>' +
+                        '<input type="checkbox" data-rend="' + escHtml(c.key) + '"' + (_rendM.sel[c.key] ? ' checked' : '') + ' onchange="rendTildar(this)" aria-label="Rendir ' + escHtml((c.uf ? 'UF ' + c.uf : 'sin unidad') + ', ' + emitFmt(c.monto, mon)) + '" style="margin-top:3px;"></label>';
+                }).join('') : '<span style="color:var(--text-3);">—</span>';
+            };
+            var uf = g.uf ? '<strong>' + escHtml(g.uf) + '</strong>'
+                : '<input type="text" value="' + escHtml(_rendM.uf[g.cobros[0].key] || '') + '" data-rend="' + escHtml(g.cobros[0].key) + '" oninput="_rendM.uf[this.dataset.rend]=this.value.trim()" placeholder="¿UF?" aria-label="Unidad de este cobro" style="width:80px;">';
+            return '<tr><td>' + uf + '</td><td>' + escHtml(g.nombre || '—') + '</td><td style="text-align:right;">' + celda('adm') + '</td><td style="text-align:right;">' + celda('res') + '</td></tr>';
+        }).join('');
+        var mix = []; _rendCobros(mix); mix = mix.filter(function(c) { return c.moneda === mon; });
+        document.getElementById('rendMixtos').innerHTML = mix.length ? '⚠️ No entran ' + mix.length + ' cobro(s) que nombran los dos fondos en un solo importe (' +
+            mix.map(function(c) { return (c.uf ? 'UF ' + escHtml(c.uf) + ': ' : '') + escHtml(emitFmt(c.monto, mon)); }).join(', ') + '). Cargalos como dos cobros, uno por fondo.' : '';
+        _rendResumen();
+    }
+    function rendTildar(el) { _rendM.sel[el.dataset.rend] = el.checked; _rendResumen(); }
+    function rendTildarTodos(si) {
+        _rendM.cobros.forEach(function(c) { _rendM.sel[c.key] = !!si; });
+        document.querySelectorAll('#rendFilas input[type="checkbox"]').forEach(function(x) { x.checked = !!si; });
+        _rendResumen();
+    }
+    function _rendElegidos() { return _rendM.cobros.filter(function(c) { return _rendM.sel[c.key]; }); }
+    function _rendResumen() {
+        var mon = document.getElementById('rendMoneda').value, l = _rendElegidos(), queda = _cufR2(_rendSuma(_rendM.cobros) - _rendSuma(l));
+        document.getElementById('rendTotAdm').textContent = emitFmt(_rendSuma(l, 'adm'), mon);
+        document.getElementById('rendTotRes').textContent = emitFmt(_rendSuma(l, 'res'), mon);
+        document.getElementById('rendTotal').textContent = emitFmt(_rendSuma(l), mon);
+        document.getElementById('rendTotalSub').textContent = _rendGrupos(l).length + ' unidad(es)' + (queda > 0 ? ' · quedan sin rendir ' + emitFmt(queda, mon) : '');
+        document.getElementById('rendGuardar').disabled = !l.length;
+    }
+    function _rendPoblarCuentas(selId, moneda) {
+        var sel = document.getElementById(selId), cur = sel.value;
+        sel.innerHTML = '<option value="">— Seleccionar cuenta —</option>' + (cuentasBancarias || []).filter(function(cu) { return (cu.moneda || 'ARS') === moneda; }).map(function(cu) {
+            return '<option value="' + escHtml(cu.id || cu.banco) + '">' + escHtml(cu.banco + ' · ' + (cu.tipo || '')) + '</option>';
+        }).join('');
+        sel.value = cur; if (sel.selectedIndex < 0) sel.value = '';
+    }
+    // El medio y la cuenta se piden acá sólo si la plata sale en el momento; si sale al firmar, se piden ahí.
+    function rendMedioCambio() {
+        var ya = document.getElementById('rendAlEmitir').checked, banco = document.getElementById('rendMedio').value === 'A';
+        document.getElementById('rendMedioWrap').style.display = ya ? '' : 'none';
+        document.getElementById('rendCuentaWrap').style.display = (ya && banco) ? '' : 'none';
+        if (ya && banco) _rendPoblarCuentas('rendCuenta', document.getElementById('rendMoneda').value);
+    }
+    // Compara con la planilla del módulo Unidades para mostrar qué unidades no tienen los fondos cobrados. El edificio se reconoce por sus unidades
+    // (al menos 3 y el 80 % de las que ya tienen cobros): no hay un vínculo guardado entre proyecto y edificio. Si no se puede leer, no se muestra nada.
+    async function _rendPintarFaltan() {
+        var st = _rendM, el = document.getElementById('rendFaltan'), planillas;
+        try {
+            var snap = await db.ref('global/edificios').once('value'), v = snap.val() || {};
+            planillas = Object.keys(v).map(function(id) {
+                return { nombre: (v[id] && v[id].nombre) || id, ufs: Object.values((v[id] && v[id].unidades) || {}).filter(Boolean).sort(function(a, b) { return (a.o || 0) - (b.o || 0); }).map(function(u) { return String(u.n || '').replace(/\s+/g, '').toUpperCase(); }).filter(Boolean) };
+            });
+        } catch (e) { return; }
+        if (!_rendM || _rendM !== st) return;
+        var tiene = {}; _rendCobros().forEach(function(c) { if (c.uf) (tiene[c.uf] = tiene[c.uf] || {})[c.k] = 1; });
+        var con = Object.keys(tiene), mejor = null;
+        planillas.forEach(function(ed) { var n = con.filter(function(u) { return ed.ufs.indexOf(u) >= 0; }).length; if (n >= 3 && n >= con.length * 0.8 && (!mejor || n > mejor.n)) mejor = { n: n, ed: ed }; });
+        if (!mejor) return;
+        var deptos = mejor.ed.ufs.filter(function(u) { return /^\d/.test(u); });   // sin PB ni cocheras (CC1…)
+        var sin = deptos.filter(function(u) { return !tiene[u]; }), uno = deptos.filter(function(u) { return tiene[u] && !(tiene[u].adm && tiene[u].res); });
+        el.innerHTML = (sin.length ? '<div><strong>Todavía sin estos fondos cobrados (' + sin.length + '):</strong> ' + escHtml(sin.join(', ')) + '</div>' : '<div>Todas las unidades de la planilla tienen los fondos cobrados.</div>') +
+            (uno.length ? '<div style="color:var(--warn);"><strong>Con uno solo de los dos fondos:</strong> ' + escHtml(uno.map(function(u) { return u + (tiene[u].adm ? ' (falta reserva)' : ' (falta administración)'); }).join(', ')) + '</div>' : '') +
+            '<div style="color:var(--text-3);">Según la planilla de unidades de ' + escHtml(mejor.ed.nombre) + ', sin PB ni cocheras.</div>';
+    }
+
+    async function rendEmitir(imprimir) {
+        if (_rendOcupado || !_rendM) return;
+        if (!_rendPuede()) { alert('No tenés permisos para emitir rendiciones.'); return; }
+        var val = function(id) { return document.getElementById(id).value.trim(); };
+        var fecha = val('rendFecha'), admin = val('rendAdmin'), moneda = val('rendMoneda'), l = _rendElegidos();
+        if (!l.length) { alert('Tildá al menos un cobro para rendir.'); return; }
+        if (!admin) { alert('Poné el nombre del administrador que recibe los fondos.'); document.getElementById('rendAdmin').focus(); return; }
+        if (!fecha) { alert('Poné la fecha de la rendición.'); return; }
+        var sinUF = l.filter(function(c) { return !c.uf && !_rendM.uf[c.key]; });
+        if (sinUF.length) { alert('Hay ' + sinUF.length + ' cobro(s) sin unidad. Escribí a qué UF corresponden, o destildalos.'); return; }
+        var ya = document.getElementById('rendAlEmitir').checked, tipoAB = val('rendMedio') === 'A' ? 'A' : 'B', cuentaId = tipoAB === 'A' ? val('rendCuenta') : '';
+        if (ya && tipoAB === 'A' && !cuentaId) { alert('Seleccioná la cuenta bancaria de la que sale la plata.'); return; }
+        // Mientras el cuadro estaba abierto alguien pudo corregir o borrar un cobro: se rinde lo que hay ahora, nunca lo que se veía antes.
+        var hoy = {}; _rendPendientes().forEach(function(c) { hoy[c.key] = c; });
+        if (l.some(function(c) { return !hoy[c.key] || hoy[c.key].monto !== c.monto || hoy[c.key].moneda !== c.moneda || hoy[c.key].k !== c.k; })) {
+            alert('Cambió alguno de los cobros mientras armabas la rendición. Se actualizó la lista: revisala y volvé a guardar.');
+            rendMonedaCambio(); return;
+        }
+        var items = l.map(function(c) { return { key: c.key, k: c.k, uf: c.uf || _rendM.uf[c.key], nombre: c.nombre || '', monto: c.monto, fecha: c.fecha, nro: c.nro }; }).sort(_rendOrdenUF);
+        var total = _rendSuma(items);
+        if (ya && !confirm('Se va a registrar AHORA la salida de ' + emitFmt(total, moneda) + (tipoAB === 'A' ? ' del banco' : ' de la caja en efectivo') + ', entregados a ' + admin + '.\n\n¿Confirmás?')) return;
+        var id = 'REND-' + Date.now() + '-' + Math.floor(Math.random() * 1000), base = getBasePath();
+        var rec = { id: id, fecha: fecha, administrador: admin, adminDoc: val('rendAdminDoc'), moneda: moneda, items: items, totAdm: _rendSuma(items, 'adm'), totRes: _rendSuma(items, 'res'), total: total, obs: val('rendObs'), estado: 'pendiente' };
+        var choque = '', nro = '', bt = ['rendGuardar', 'rendGuardarSolo'];
+        _rendOcupado = true; bt.forEach(function(b) { document.getElementById(b).disabled = true; });
+        try {
+            var res = await db.ref(base + '/rendicionesFondos').transaction(function(cur) {
+                choque = ''; cur = cur || {};
+                var max = 0;
+                Object.keys(cur).forEach(function(x) {
+                    var r = cur[x]; if (!r) return;
+                    max = Math.max(max, parseInt(String(r.nro || '').replace(/\D/g, ''), 10) || 0);
+                    if (r.estado !== 'anulada' && _rendItems(r).some(function(i) { return items.some(function(j) { return j.key === i.key; }); })) choque = r.nro || 'otra rendición';
+                });
+                if (choque) return;   // aborta sin escribir
+                nro = 'RF-' + String(max + 1).padStart(4, '0');
+                cur[id] = Object.assign({}, rec, { nro: nro });
+                return cur;
+            });
+            if (!res || !res.committed) { alert(choque ? 'Alguno de estos cobros ya está en la rendición ' + choque + ' (la hizo otra persona recién). No se guardó nada.' : 'No se pudo guardar la rendición. Revisá la conexión e intentá de nuevo.'); return; }
+        } catch (err) {
+            console.error(err); alert('No se pudo guardar la rendición: ' + (err && err.message || err)); return;
+        } finally {
+            _rendOcupado = false; bt.forEach(function(b) { document.getElementById(b).disabled = false; });
+        }
+        rec.nro = nro;
+        cerrarRendicion();
+        if (ya) {
+            try { await _rendRegistrarEgreso(base, id, fecha, tipoAB, cuentaId); }
+            catch (err) { console.error(err); alert('La rendición ' + nro + ' quedó guardada, pero NO se registró la salida de la plata: ' + (err && err.message || err) + '\n\nHacelo con el botón «✅ Firmada: registrar egreso» de la lista.'); }
+        }
+        if (imprimir) _rendImprimir(rec);
+    }
+
+    // El egreso y el cambio de estado van en UN update, con id de movimiento fijo: repetirlo escribe el mismo nodo y no duplica la salida.
+    async function _rendRegistrarEgreso(base, id, fecha, tipoAB, cuentaId) {
+        var r = (await db.ref(base + '/rendicionesFondos/' + id).once('value')).val();   // lo que dice la base, no la memoria: otra persona pudo anularla
+        if (!r) throw new Error('la rendición ya no existe.');
+        if (r.estado !== 'pendiente') throw new Error(r.estado === 'anulada' ? 'la rendición está anulada.' : 'la salida de esta plata ya estaba registrada.');
+        var banco = tipoAB === 'A', movId = 'rendmov_' + id;
+        var mov = {
+            id: movId, fecha: fecha, tipo: banco ? 'mov_banco_salida' : 'mov_egreso_caja', esEgreso: true, tipoAB: banco ? 'A' : 'B',
+            origen: 'Rendición ' + r.nro + ' — ' + r.administrador + ' · Fondos de administración y reserva', referencia: r.nro,
+            moneda: r.moneda || 'ARS', monto: r.total, rendicionId: id, fondoTerceros: true
+        };
+        if (banco) { mov.esBancario = true; mov.cuentaId = cuentaId; mov.medio = 'Transferencia'; mov.origenDest = r.administrador; }
+        var upd = {}, ru = 'rendicionesFondos/' + id + '/';
+        upd[ru + 'estado'] = 'entregada'; upd[ru + 'fechaEntrega'] = fecha; upd[ru + 'tipoAB'] = mov.tipoAB; upd[ru + 'cuentaId'] = cuentaId || ''; upd[ru + 'movId'] = movId;
+        upd['ingGeneral/' + movId] = mov;
+        await db.ref(base).update(upd);
+    }
+    function rendAbrirFirma(id) {
+        var r = _rendBuscar(id);
+        if (!_rendPuede() || !r || r.estado !== 'pendiente') return;
+        _rendFirmaId = id;
+        document.getElementById('rendFirmaTxt').innerHTML = 'Rendición <strong>' + escHtml(r.nro) + '</strong>: salen <strong>' + escHtml(emitFmt(r.total, r.moneda)) + '</strong> para <strong>' + escHtml(r.administrador) + '</strong>.';
+        document.getElementById('rendFirmaFecha').value = _hoyLocalISO();
+        document.getElementById('rendFirmaMedio').value = 'B';
+        rendFirmaMedioCambio();
+        document.getElementById('modalRendFirma').classList.add('active');
+    }
+    function cerrarRendFirma() { document.getElementById('modalRendFirma').classList.remove('active'); _rendFirmaId = ''; }
+    function rendFirmaMedioCambio() {
+        var r = _rendBuscar(_rendFirmaId), banco = document.getElementById('rendFirmaMedio').value === 'A';
+        document.getElementById('rendFirmaCuentaWrap').style.display = banco ? '' : 'none';
+        if (banco && r) _rendPoblarCuentas('rendFirmaCuenta', r.moneda || 'ARS');
+    }
+    async function rendConfirmarFirma() {
+        if (_rendOcupado || !_rendFirmaId) return;
+        var fecha = document.getElementById('rendFirmaFecha').value, tipoAB = document.getElementById('rendFirmaMedio').value === 'A' ? 'A' : 'B';
+        var cuentaId = tipoAB === 'A' ? document.getElementById('rendFirmaCuenta').value : '';
+        if (!fecha) { alert('Poné la fecha en que se entregó la plata.'); return; }
+        if (tipoAB === 'A' && !cuentaId) { alert('Seleccioná la cuenta bancaria de la que salió la plata.'); return; }
+        var bt = document.getElementById('rendFirmaBtn');
+        _rendOcupado = true; bt.disabled = true;
+        try { await _rendRegistrarEgreso(getBasePath(), _rendFirmaId, fecha, tipoAB, cuentaId); cerrarRendFirma(); }
+        catch (err) { console.error(err); alert('No se registró la salida: ' + (err && err.message || err)); }
+        finally { _rendOcupado = false; bt.disabled = false; }
+    }
+    async function rendAnular(id) {
+        var r = _rendBuscar(id);
+        if (!_rendPuede() || !r || r.estado === 'anulada' || _rendOcupado) return;
+        if (!confirm('¿Anular la rendición ' + r.nro + ' por ' + emitFmt(r.total, r.moneda) + '?\n\n' + (r.estado === 'entregada' ? 'Se borra su egreso, así que esa plata vuelve a figurar en ' + (r.tipoAB === 'A' ? 'el banco' : 'la caja') + '. ' : '') +
+            'Los cobros vuelven a quedar pendientes de rendir. La rendición queda en la lista como anulada y su número no se vuelve a usar.')) return;
+        var upd = {}, ru = 'rendicionesFondos/' + id + '/';
+        upd[ru + 'estado'] = 'anulada'; upd[ru + 'anuladaEl'] = _hoyLocalISO(); upd[ru + 'movId'] = null;
+        upd['ingGeneral/rendmov_' + id] = null;
+        _rendOcupado = true;
+        try { await db.ref(getBasePath()).update(upd); }
+        catch (err) { console.error(err); alert('No se pudo anular: ' + (err && err.message || err)); }
+        finally { _rendOcupado = false; }
+    }
+    // El egreso de una rendición no se edita ni se borra suelto: quedaría firmada una plata que en la caja no salió (o salió por otro importe).
+    function _rendMovBloqueado(ig) {
+        if (!ig || !ig.rendicionId) return false;
+        alert('Este egreso es de la rendición de fondos ' + (ig.referencia || '') + '.\n\nPara deshacerlo, anulá la rendición desde Documentos emitidos → Rendiciones de fondos.');
+        return true;
+    }
+    function rendAdjuntar(id) {
+        if (!_rendPuede()) return;
+        _rendAdjId = id; var f = document.getElementById('rendArchivo'); f.value = ''; f.click();
+    }
+    async function rendAdjuntarElegido() {
+        var f = document.getElementById('rendArchivo'), id = _rendAdjId, ref = REF_RENDICIONES, docs = REF_DOCS;
+        if (!id || !f.files || !f.files[0]) return;
+        try {
+            var sub = await _cobroAlqSubirAdj('rendArchivo', 'REND', 'La rendición firmada');
+            if (!sub) return;
+            var r = (await ref.child(id).once('value')).val();
+            if (!r) { docs.child(sub.id).remove(); alert('La rendición ya no existe: el archivo no se guardó.'); return; }
+            await ref.child(id).update({ adjuntoId: sub.id, adjuntoNombre: sub.nombre || '', adjuntoTipo: sub.tipo || '' });
+            if (r.adjuntoId && r.adjuntoId !== sub.id) docs.child(r.adjuntoId).remove();
+        } catch (err) { alert('No se pudo adjuntar: ' + (err.message || err)); }
+        f.value = '';
+    }
+
+    // ── Lista, debajo de los documentos emitidos ─────────────────────────────────
+    // Lo que ya no coincide con la caja: un cobro rendido que después se corrigió o se borró, o el egreso que falta.
+    function _rendAvisos(r, cobros) {
+        if (r.estado === 'anulada' || !_emitidosCargados) return [];
+        var av = [], mal = _rendItems(r).filter(function(i) { var c = cobros[i.key]; return !c || c.monto !== _cufR2(i.monto) || c.k !== i.k; });
+        if (mal.length) av.push('Después de emitirla cambió o se borró el cobro de ' + mal.map(function(i) { return 'UF ' + i.uf; }).filter(function(x, n, l) { return l.indexOf(x) === n; }).join(', ') + '.');
+        if (r.estado === 'entregada' && !(ingGeneral || []).some(function(m) { return m && m.rendicionId === r.id; })) av.push('Su egreso ya no está en la caja.');
+        return av;
+    }
+    function renderRendiciones() {
+        var cont = document.getElementById('rendLista'); if (!cont) return;
+        var todos = _rendCobros(), cobros = {}; todos.forEach(function(c) { cobros[c.key] = c; });
+        var tom = _rendTomados(), pend = todos.filter(function(c) { return !tom[c.key]; }), ed = _rendPuede();
+        var res = document.getElementById('rendPendiente');
+        res.innerHTML = !_rendCargadas ? '' : pend.length ? ['ARS', 'USD'].map(function(m) {
+            var l = pend.filter(function(c) { return c.moneda === m; });
+            return l.length ? '<strong>Pendiente de rendir: ' + escHtml(emitFmt(_rendSuma(l), m)) + '</strong> · administración ' + escHtml(emitFmt(_rendSuma(l, 'adm'), m)) + ' · reserva ' + escHtml(emitFmt(_rendSuma(l, 'res'), m)) + ' · ' + _rendGrupos(l).length + ' unidad(es)' : '';
+        }).filter(Boolean).join('<br>') : (todos.length ? 'Todos los fondos cobrados ya están en una rendición.' : '');
+        res.style.display = res.innerHTML ? '' : 'none';
+        var lista = (rendicionesFondos || []).filter(Boolean), q = _rendNorm((document.getElementById('buscadorEmitido') || {}).value).trim();
+        document.getElementById('rendCont').textContent = lista.length ? '(' + lista.length + ')' : '';
+        if (q) lista = lista.filter(function(r) { return _rendNorm([r.nro, r.administrador, r.obs].concat(_rendItems(r).map(function(i) { return i.uf + ' ' + i.nombre; })).join(' ')).indexOf(q) >= 0; });
+        lista.sort(function(a, b) { return String(b.nro || '').localeCompare(String(a.nro || '')); });
+        if (!lista.length) { cont.innerHTML = '<div class="empty-msg" style="padding:14px;">' + (q ? 'Ninguna rendición coincide con la búsqueda.' : 'Todavía no hay rendiciones.') + '</div>'; return; }
+        cont.innerHTML = lista.map(function(r) {
+            var id = _jsq(r.id), av = _rendAvisos(r, cobros), n = _rendGrupos(_rendItems(r)).length;
+            var est = r.estado === 'entregada' ? '<span class="badge-rol badge-ok">✓ Entregada el ' + (r.fechaEntrega ? formatearFecha(r.fechaEntrega) : '—') + ' · ' + (r.tipoAB === 'A' ? 'banco' : 'efectivo') + '</span>'
+                : r.estado === 'anulada' ? '<span class="badge-rol">Anulada</span>' : '<span class="badge-rol badge-warn" title="El egreso se registra cuando el administrador firma">⏳ Falta la firma: la plata no salió</span>';
+            return '<div style="display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:10px 16px;border-top:1px solid var(--border);' + (r.estado === 'anulada' ? 'opacity:.6;' : '') + '">'
+                + '<div style="min-width:240px;flex:1;"><div style="font-weight:600;font-size:13px;">' + (r.fecha ? formatearFecha(r.fecha) : '—') + ' · ' + escHtml(r.nro || '') + ' · ' + escHtml(r.administrador || '') + ' · ' + escHtml(emitFmt(r.total, r.moneda)) + '</div>'
+                + '<div style="font-size:12px;color:var(--text-2);margin-top:2px;">Administración ' + escHtml(emitFmt(r.totAdm, r.moneda)) + ' · Reserva ' + escHtml(emitFmt(r.totRes, r.moneda)) + ' · ' + n + ' unidad(es)</div>'
+                + av.map(function(a) { return '<div style="font-size:12px;color:var(--danger);margin-top:2px;">⚠️ ' + escHtml(a) + '</div>'; }).join('') + '</div>'
+                + '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' + est
+                + (ed && r.estado === 'pendiente' ? '<button class="btn btn-gold btn-sm" onclick="rendAbrirFirma(\'' + id + '\')" title="El administrador firmó y recibió la plata: registrar la salida de la caja">✅ Firmada: registrar egreso</button>' : '')
+                + '<button class="btn btn-outline btn-sm" onclick="imprimirRendicion(\'' + id + '\')" title="Imprimir para firmar">🖨️ Imprimir</button>'
+                + (r.adjuntoId ? '<button class="btn btn-outline btn-sm" onclick="descargarDoc(\'' + _jsq(r.adjuntoId) + '\',\'' + _jsq(r.adjuntoNombre || 'rendición firmada') + '\')" title="Ver la copia firmada">📎 Ver firmada</button>' : '')
+                + (ed && r.estado !== 'anulada' ? '<button class="btn btn-outline btn-sm" onclick="rendAdjuntar(\'' + id + '\')" title="Foto o escaneo de la rendición firmada">' + (r.adjuntoId ? '🔄' : '📤 Adjuntar firmada') + '</button>'
+                    + '<button class="btn btn-danger-sm" onclick="rendAnular(\'' + id + '\')" title="Anular esta rendición">Anular</button>' : '')
+                + '</div></div>';
+        }).join('');
+    }
+
+    function imprimirRendicion(id) { var r = _rendBuscar(id); if (!r) { alert('Esta rendición ya no existe.'); return; } _rendImprimir(r); }
+    function _rendImprimir(r) {
+        var emp = getEmpresaParaRecibo(), hoy = new Date().toLocaleDateString('es-AR'), f = function(n) { return emitFmt(n, r.moneda); };
+        var cab = buildReciboHeader('Rendición de fondos', r.nro || null, r.fecha ? formatearFecha(r.fecha) : hoy, { label: 'Administrador del consorcio', nombre: r.administrador || '—', detalle: r.adminDoc ? 'DNI / CUIT: ' + escHtml(r.adminDoc) : '' });
+        var gr = _rendGrupos(_rendItems(r).slice().sort(_rendOrdenUF));
+        var filas = gr.map(function(g) {
+            var fechas = g.cobros.map(function(c) { return c.fecha; }).filter(function(x, n, l) { return x && l.indexOf(x) === n; }).sort();
+            return '<tr><td><strong>' + escHtml(g.uf) + '</strong></td><td>' + escHtml(g.nombre || '') + '</td><td>' + (fechas.length ? fechas.map(formatearFecha).join('<br>') : '—') + '</td>' +
+                REND_FONDOS.map(function(x) { var m = _rendSuma(g.cobros, x.k); return '<td class="tr" style="font-weight:400;">' + (m ? f(m) : '—') + '</td>'; }).join('') + '<td class="tr">' + f(_rendSuma(g.cobros)) + '</td></tr>';
+        }).join('');
+        var firma = function(rol, nombre) {
+            return '<div class="fi">' + rol + ' — ' + escHtml(nombre || '') + '<div style="font-weight:400;letter-spacing:0;text-transform:none;margin-top:14px;text-align:left;font-size:10px;color:#777;line-height:2.4;">Aclaración: ____________________________<br>DNI / CUIT: ____________________________<br>Fecha: ____ / ____ / ________</div></div>';
+        };
+        // Hasta ~40 unidades: filas más bajas que las de un recibo, el encabezado se repite en cada hoja y ninguna fila se parte.
+        var css = '<style>table.tbl{margin-bottom:18px;}table.tbl thead{display:table-header-group;}table.tbl tfoot{display:table-row-group;}table.tbl tr{page-break-inside:avoid;break-inside:avoid;}table.tbl thead th{padding:8px;}table.tbl tbody td{padding:6px 8px;font-size:12px;}table.tbl tbody td.tr,table.tbl tfoot td.tr{white-space:nowrap;}table.tbl tfoot td{padding:9px 8px;font-size:12px;}</style>';
+        var html = '<html><head><meta charset="UTF-8"><title>Rendición de fondos ' + escHtml(r.nro || '') + '</title>' + _rCSS() + css + '</head><body><div class="pg">' + cab +
+            (r.estado === 'anulada' ? '<div style="border:2px solid #c0392b;color:#c0392b;text-align:center;font-weight:800;letter-spacing:.2em;padding:8px;margin-bottom:14px;">ANULADA</div>' : '') +
+            '<table class="tbl"><thead><tr><th>Unidad</th><th>Titular</th><th>Cobrado el</th><th class="tr">Administración</th><th class="tr">Reserva</th><th class="tr">Total</th></tr></thead><tbody>' + filas + '</tbody>' +
+            '<tfoot><tr><td colspan="3">Total · ' + gr.length + (gr.length === 1 ? ' unidad' : ' unidades') + '</td><td class="tr">' + f(r.totAdm) + '</td><td class="tr">' + f(r.totRes) + '</td><td class="tr">' + f(r.total) + '</td></tr></tfoot></table>' +
+            '<div style="font-size:12px;line-height:1.7;color:#222;page-break-inside:avoid;"><strong>' + escHtml(emp.nombre) + '</strong> rinde y entrega a <strong>' + escHtml(r.administrador || '') + '</strong> la suma de <strong>' + f(r.total) + '</strong>, correspondiente a los fondos de administración y de reserva de las unidades funcionales detalladas, que cobró por cuenta y orden de la administración al entregar las posesiones. Con su firma, el administrador deja constancia de que recibe esa suma.' +
+            (r.obs ? '<br><strong>Observaciones:</strong> ' + escHtml(r.obs) : '') + '</div>' +
+            '<div style="margin-top:10px;font-size:11px;color:#666;"><strong>Documento no válido como factura.</strong> No es un comprobante fiscal. Se firma en dos ejemplares.</div>' +
+            '<div class="firmas" style="page-break-inside:avoid;break-inside:avoid;">' + firma('Recibí conforme', r.administrador) + firma('Entregó', emp.nombre) + '</div>' +
+            '<div class="pie">' + escHtml(r.nro || '') + ' · Documento no fiscal · Impreso el ' + hoy + ' · ' + escHtml(emp.nombre) + '</div></div></body></html>';
+        _imprimirDocHTML(html);
+    }
+
     function imprimirContratoAlquiler(idx) {
         var a = alquileres[idx]; if (!a) return;
         var cobros = a.cobrosHistorial || [];
@@ -41482,6 +41926,7 @@
     function cerrarModalIngGeneral() { document.getElementById('modalIngGeneral').classList.remove('active'); }
     function editarMovCaja(idx){
         var ig=ingGeneral[idx];if(!ig)return;
+        if (_rendMovBloqueado(ig)) return;
         if (_cajaOculto(ig)) { alert('Este movimiento es confidencial. Solo el Super Usuario puede verlo o editarlo.'); return; }
         editandoIgIdx=idx;
         var esEgr=ig.esEgreso||ig.tipo==='mov_egreso_caja';
@@ -41507,6 +41952,7 @@
     function eliminarMovCaja(idx){
         var ig = ingGeneral[idx];
         if(!ig) return;
+        if (_rendMovBloqueado(ig)) return;
         var _espejo = (ig.prestamoContraparte && ig.prestamoContraparte.id) ? JSON.parse(JSON.stringify(ig)) : null;
         if(!confirm(_espejo
             ? '¿Eliminar este préstamo?\n\nTambién se elimina el movimiento que generó en la otra empresa.'
@@ -42249,6 +42695,7 @@
     }
 
     function imprimirComprobanteIngGeneral(ig) {
+        if (ig && ig.rendicionId && _rendBuscar(ig.rendicionId)) { imprimirRendicion(ig.rendicionId); return; }   // el papel de este egreso es la rendición firmada
         var fmtI = function(n,mon){ return (mon==='USD'?'USD ':'$ ')+Number(n||0).toLocaleString('es-AR',{maximumFractionDigits:2}); };
         var emision = new Date().toLocaleDateString('es-AR');
         var emp = getEmpresaParaRecibo();
@@ -43850,7 +44297,7 @@
             filas.push({
                 src: 'movcaja_legacy', datoIdx: igIdx, pagoIdx: -1, mon: _monDe(ig),
                 fecha: ig.fecha,
-                proveedor: tLegE[ig.tipo] || (ig.esBancario ? 'Movimiento bancario' : 'Movimiento de caja'),
+                proveedor: ig.fondoTerceros ? 'Fondos rendidos (no es gasto)' : tLegE[ig.tipo] || (ig.esBancario ? 'Movimiento bancario' : 'Movimiento de caja'),
                 concepto: _cajaDescMask(ig, ig.origen || ig.referencia || '—'),
                 // Los movimientos bancarios son "Banco" (A); si no, respetan su tipoAB (default Efectivo)
                 modalidad: (ig.esBancario || ig.tipo === 'mov_banco_salida' || ig.tipo === 'mov_banco_entrada' || ig.tipoAB === 'A') ? 'A' : 'B',
@@ -51279,6 +51726,72 @@
     </div>
   </div>
   <input type="file" id="entDocArchivo" accept="image/*,application/pdf" style="display:none;" onchange="entDocAdjuntarElegido()">
+</div>
+
+<!-- ═══════════════ MODAL: RENDICIÓN DE FONDOS AL ADMINISTRADOR ═══════════════ -->
+<div class="modal" id="modalRendicion">
+  <div class="modal-box modal-box-xl">
+    <div class="modal-head">
+      <h2>🏛️ Rendición de fondos al administrador</h2>
+      <button class="modal-close" onclick="cerrarRendicion()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-hint" style="margin-bottom:12px;">Comprobante <strong>no fiscal</strong> con los fondos de administración y de reserva que cobraste y todavía no rendiste. Lo firma el administrador y esa plata sale como egreso.</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:0 12px;">
+        <div class="form-group"><label for="rendAdmin">Administrador que recibe *</label><input type="text" id="rendAdmin" list="rendAdminList" placeholder="Nombre o razón social" autocomplete="off"><datalist id="rendAdminList"></datalist></div>
+        <div class="form-group"><label for="rendAdminDoc">DNI / CUIT <span style="color:var(--text-3);font-weight:400;">(opcional)</span></label><input type="text" id="rendAdminDoc"></div>
+        <div class="form-group"><label for="rendFecha">Fecha *</label><input type="date" id="rendFecha"></div>
+        <div class="form-group" id="rendMonedaWrap"><label for="rendMoneda">Moneda</label><select id="rendMoneda" onchange="rendMonedaCambio()"></select></div>
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-bottom:6px;">
+        <button type="button" class="btn btn-outline btn-sm" onclick="rendTildarTodos(true)">Tildar todos</button>
+        <button type="button" class="btn btn-outline btn-sm" onclick="rendTildarTodos(false)">Ninguno</button>
+      </div>
+      <div class="table-wrap" style="max-height:42vh;overflow:auto;border:1px solid var(--border);border-radius:10px;">
+        <table>
+          <thead><tr><th>Unidad</th><th>Titular</th><th style="text-align:right;">Administración</th><th style="text-align:right;">Reserva</th></tr></thead>
+          <tbody id="rendFilas"></tbody>
+          <tfoot><tr style="font-weight:700;"><td colspan="2">Total a rendir</td><td style="text-align:right;" id="rendTotAdm"></td><td style="text-align:right;" id="rendTotRes"></td></tr></tfoot>
+        </table>
+      </div>
+      <div id="rendMixtos" class="form-hint" style="color:var(--warn);"></div>
+      <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;margin:12px 0;"><span id="rendTotalSub" class="form-hint" style="margin:0;"></span><strong style="font-size:18px;" id="rendTotal" aria-live="polite"></strong></div>
+      <div id="rendFaltan" class="form-hint" style="margin-bottom:12px;line-height:1.6;"></div>
+      <div class="form-group"><label>¿Cuándo sale la plata?</label>
+        <label style="display:flex;gap:8px;align-items:center;font-weight:400;margin:4px 0;"><input type="radio" name="rendCuando" id="rendAlFirmar" checked onchange="rendMedioCambio()"> Cuando firme el administrador: lo registro después, desde la lista</label>
+        <label style="display:flex;gap:8px;align-items:center;font-weight:400;margin:4px 0;"><input type="radio" name="rendCuando" id="rendAlEmitir" onchange="rendMedioCambio()"> Ahora: la plata ya se entrega</label>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:0 12px;">
+        <div class="form-group" id="rendMedioWrap"><label for="rendMedio">Sale de</label><select id="rendMedio" onchange="rendMedioCambio()"><option value="B">💵 Caja (efectivo)</option><option value="A">🏦 Banco</option></select></div>
+        <div class="form-group" id="rendCuentaWrap"><label for="rendCuenta">Cuenta</label><select id="rendCuenta"></select></div>
+      </div>
+      <div class="form-group"><label for="rendObs">Observaciones (opcional)</label><textarea id="rendObs" rows="2" style="width:100%;"></textarea></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+        <button type="button" class="btn btn-outline" onclick="cerrarRendicion()">Cancelar</button>
+        <button type="button" class="btn btn-outline" id="rendGuardarSolo" onclick="rendEmitir(false)">Guardar sin imprimir</button>
+        <button type="button" class="btn btn-gold" id="rendGuardar" onclick="rendEmitir(true)">🖨️ Guardar e imprimir</button>
+      </div>
+    </div>
+  </div>
+  <input type="file" id="rendArchivo" accept="image/*,application/pdf" style="display:none;" onchange="rendAdjuntarElegido()">
+</div>
+<div class="modal" id="modalRendFirma">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h2>✅ Registrar la entrega de los fondos</h2>
+      <button class="modal-close" onclick="cerrarRendFirma()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="rendFirmaTxt" style="margin-bottom:12px;"></div>
+      <div class="form-group"><label for="rendFirmaFecha">Fecha en que firmó y recibió la plata *</label><input type="date" id="rendFirmaFecha"></div>
+      <div class="form-group"><label for="rendFirmaMedio">Salió de</label><select id="rendFirmaMedio" onchange="rendFirmaMedioCambio()"><option value="B">💵 Caja (efectivo)</option><option value="A">🏦 Banco</option></select></div>
+      <div class="form-group" id="rendFirmaCuentaWrap"><label for="rendFirmaCuenta">Cuenta</label><select id="rendFirmaCuenta"></select></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+        <button type="button" class="btn btn-outline" onclick="cerrarRendFirma()">Cancelar</button>
+        <button type="button" class="btn btn-gold" id="rendFirmaBtn" onclick="rendConfirmarFirma()">Registrar el egreso</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <!-- ═══════════════ MODAL: FINALIZAR LOCACIÓN (alquileres) ═══════════════ -->
