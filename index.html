@@ -3728,7 +3728,7 @@
             </div>
             <div id="atajosModulos"></div>
             <button class="btn-logout" onclick="cerrarSesion()">Cerrar sesión</button>
-            <div id="appVersion" style="margin-top:8px;font-size:11px;color:var(--text-3);text-align:center;letter-spacing:.3px;">v601</div>
+            <div id="appVersion" style="margin-top:8px;font-size:11px;color:var(--text-3);text-align:center;letter-spacing:.3px;">v602</div>
         </div>
     </nav>
 
@@ -9311,7 +9311,9 @@
                 resp = await _geminiProxy(MODELOS_PDF[_mi], body);
                 if (resp.ok) { lastErrMsg = null; break; }
                 var _ed = await resp.json().catch(function(){ return {}; });
-                lastErrMsg = (_ed.error && _ed.error.message) || ('Error ' + resp.status);
+                lastErrMsg = _geminiErrMsg(resp, _ed);
+                // Key inválida o cuenta sin saldo: falla igual con cualquier modelo, no reintentamos.
+                if (geminiNoReintentar(lastErrMsg)) break;
             }
             if (lastErrMsg) throw new Error(lastErrMsg);
 
@@ -17186,8 +17188,8 @@
                 resp = await _geminiProxy(MODELOS_PDF[i], body);
                 if (resp.ok){ lastErr = null; break; }
                 var ed = await resp.json().catch(function(){ return {}; });
-                lastErr = (ed.error && ed.error.message) || ('Error ' + resp.status);
-                if (typeof geminiEsErrorAuth === 'function' && geminiEsErrorAuth(lastErr)) break;
+                lastErr = _geminiErrMsg(resp, ed);
+                if (geminiNoReintentar(lastErr)) break;
             }
             if (lastErr) throw new Error(lastErr);
             var data = await resp.json();
@@ -17221,7 +17223,8 @@
             setSt('✅ Datos cargados desde la constancia. Revisá y guardá.');
         } catch(err) {
             setSt('');
-            alert('No se pudo leer la constancia: ' + (err.message || err));
+            var _hC = geminiHintError(String((err && err.message) || err || ''));
+            alert('No se pudo leer la constancia: ' + (err.message || err) + (_hC ? '\n\n' + _hC : ''));
             if (input) input.value = '';
         }
     }
@@ -17825,7 +17828,7 @@
     // APP_VER es literal: dice qué index.html tenés cargado AHORA (no lo que hay en el servidor).
     // Al arrancar se compara contra el CACHE de sw.js pedido sin caché; si el servidor tiene una
     // versión más nueva, el pie del menú lo avisa en rojo. Bumpear junto con sw.js.
-    var APP_VER = 'v601';
+    var APP_VER = 'v602';
     function _verChequear() {
         var el = document.getElementById('appVersion');
         if (!el) return;
@@ -19238,9 +19241,35 @@
         return /invalid authentication credentials|api key not valid|api_key_invalid|unauthenticated|permission denied|oauth 2 access token/i.test(msg || '');
     }
 
+    // ¿Falló la CUENTA y no el modelo? Sin crédito / facturación suspendida: Google responde
+    // 402 «Payment Required» (o un mensaje de prepago agotado) y es EL MISMO error con cualquier
+    // modelo, así que reintentar con el resto de la lista sólo hace esperar 15 segundos para ver
+    // lo mismo. OJO: «billing» a secas NO alcanza —el 429 de cuota por minuto también dice «check
+    // your plan and billing details» y ése SÍ puede andar con otro modelo—.
+    function geminiEsErrorSinSaldo(msg) {
+        return /\b402\b|payment required|prepay|prepaid|credits? (are |have )?(been )?(depleted|exhausted|run out)|insufficient (funds|credits?|balance)|billing (account )?(is |has )?(not (active|enabled)|disabled|suspended|inactive|closed)/i.test(msg || '');
+    }
+    // Falla igual con cualquier modelo: no se reintenta.
+    function geminiNoReintentar(msg) {
+        return geminiEsErrorAuth(msg) || geminiEsErrorSinSaldo(msg);
+    }
+    // El mensaje de error de un pedido a /gemini que no salió bien. Un 402 sin texto de Google
+    // se rotula igual (si no, queda un «Error 402» que no explica nada).
+    function _geminiErrMsg(resp, ed) {
+        var m = (ed && ed.error && (ed.error.message || (typeof ed.error === 'string' ? ed.error : ''))) || ('Error ' + resp.status);
+        if (resp.status === 402) {
+            if (m === 'Error 402') m = 'Error 402 (pago requerido)';
+            else if (!geminiEsErrorSinSaldo(m)) m = 'Error 402 (pago requerido): ' + m;
+        }
+        return m;
+    }
+
     // Devuelve un texto de ayuda según el tipo de error de Gemini (auth, cuota agotada, saturación).
     function geminiHintError(msg) {
         msg = msg || '';
+        if (geminiEsErrorSinSaldo(msg)) {
+            return '⚠️ Google rechazó el pedido por falta de saldo (error 402, «pago requerido»): la cuenta de la API key de Gemini se quedó sin crédito o sin facturación activa, así que la IA no anda con ningún modelo. Entrá a https://aistudio.google.com → Facturación (Billing), cargá saldo o activá el pago, y volvé a probar. Reintentar antes no sirve.';
+        }
         if (geminiEsErrorAuth(msg)) {
             return '⚠️ Tu API key de Gemini es inválida o fue revocada. Generá una nueva en https://aistudio.google.com/apikey y cargala en Config → Gemini (reemplazá la actual, no la agregues).';
         }
@@ -19303,7 +19332,7 @@
     // y a `gemini-3.8-flash`, cobrados a esa tarifa (el pedido no falla, así que el
     // cambio no se nota salvo por la velocidad y la factura). `gemini-2.5-flash-lite`
     // NO está deprecado: por eso queda como último recurso.
-    var IA_MODELOS_LECTURA = ['gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-2.5-flash-lite'];
+    var IA_MODELOS_LECTURA = ['gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'];
     var IA_MODELOS_CHAT    = ['gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'];
 
     // Modelo elegido a mano en Config → 🤖 Asistente (IA). Si hay uno cargado va
@@ -19316,7 +19345,9 @@
         } catch (e) { return ''; }
     }
     function _iaModelos(lista) {
-        var base = (lista || IA_MODELOS_LECTURA).slice();
+        // Sin repetidos: reintentar con el MISMO modelo que acaba de fallar son 3-4 segundos
+        // de espera para nada (la lista de lectura tuvo uno repetido desde la v598).
+        var base = (lista || IA_MODELOS_LECTURA).filter(function(m, i, a) { return a.indexOf(m) === i; });
         var elegido = _iaModeloElegido();
         if (!elegido) return base;
         return [elegido].concat(base.filter(function(m) { return m !== elegido; }));
@@ -21394,9 +21425,9 @@
                 resp = await _geminiProxy(MODELOS_PDF[_mi], body);
                 if (resp.ok) { lastErrMsg = null; break; }
                 var _ed = await resp.json().catch(function(){ return {}; });
-                lastErrMsg = (_ed.error && _ed.error.message) || ('Error ' + resp.status);
-                // Key inválida/revocada: falla igual con cualquier modelo, no reintentamos.
-                if (geminiEsErrorAuth(lastErrMsg)) break;
+                lastErrMsg = _geminiErrMsg(resp, _ed);
+                // Key inválida o cuenta sin saldo: falla igual con cualquier modelo, no reintentamos.
+                if (geminiNoReintentar(lastErrMsg)) break;
             }
             if (lastErrMsg) throw new Error(lastErrMsg);
 
@@ -22240,8 +22271,8 @@
                 resp = await _geminiProxy(MODELOS[i], body);
                 if (resp.ok) { lastErr = null; break; }
                 var ed = await resp.json().catch(function(){ return {}; });
-                lastErr = (ed.error && ed.error.message) || ('Error ' + resp.status);
-                if (typeof geminiEsErrorAuth === 'function' && geminiEsErrorAuth(lastErr)) break;
+                lastErr = _geminiErrMsg(resp, ed);
+                if (geminiNoReintentar(lastErr)) break;
             }
             if (lastErr) throw new Error(lastErr);
             var data = await resp.json();
@@ -22257,7 +22288,8 @@
             _impCargarIA('nc', ex);   // IVA por alícuota y percepciones que figuren en la nota de crédito
             est.textContent = '✅ Datos cargados. Revisalos y elegí la factura que anula.';
         } catch (err) {
-            est.innerHTML = '❌ ' + (err.message || 'No se pudo leer el PDF.') + '<br><small>Podés cargar los datos a mano igual.</small>';
+            var _hN = geminiHintError(String(err.message || ''));
+            est.innerHTML = '❌ ' + (err.message || 'No se pudo leer el PDF.') + (_hN ? '<br><small>' + _hN + '</small>' : '') + '<br><small>Podés cargar los datos a mano igual.</small>';
         }
     }
 
@@ -24804,9 +24836,9 @@
                 resp = await _geminiProxy(MODELOS[mi], body);
                 if (resp.ok) { lastErr = null; break; }
                 errData = await resp.json().catch(function(){ return {}; });
-                lastErr = new Error((errData.error && errData.error.message) || ('Error ' + resp.status));
-                // Key inválida/revocada: falla igual con cualquier modelo, no reintentamos.
-                if (geminiEsErrorAuth(lastErr.message)) break;
+                lastErr = new Error(_geminiErrMsg(resp, errData));
+                // Key inválida o cuenta sin saldo: falla igual con cualquier modelo, no reintentamos.
+                if (geminiNoReintentar(lastErr.message)) break;
             }
             if (lastErr) throw lastErr;
             var result  = await resp.json();
@@ -27900,7 +27932,9 @@
                 resp = await _geminiProxy(MODELOS_PDF[_mi], body);
                 if (resp.ok) { lastErrMsg = null; break; }
                 var _ed = await resp.json().catch(function(){ return {}; });
-                lastErrMsg = (_ed.error && _ed.error.message) || ('Error ' + resp.status);
+                lastErrMsg = _geminiErrMsg(resp, _ed);
+                // Key inválida o cuenta sin saldo: falla igual con cualquier modelo, no reintentamos.
+                if (geminiNoReintentar(lastErrMsg)) break;
             }
             if (lastErrMsg) throw new Error(lastErrMsg);
 
@@ -55289,7 +55323,9 @@
         // modelo, así que no tiene sentido reintentar con el resto de MODELOS.
         var esAuth = (err && (err.status === 'UNAUTHENTICATED' || err.code === 401))
           || /invalid authentication credentials|api key not valid|api_key_invalid/i.test(detalle);
-        if (!esAuth) {
+        // Cuenta sin saldo (402): tampoco cambia con otro modelo.
+        var esSinSaldo = (err && err.code === 402) || geminiEsErrorSinSaldo(detalle);
+        if (!esAuth && !esSinSaldo) {
           mi++;
           if (mi < MODELOS.length) { intentar(); return; }
         }
@@ -55301,7 +55337,9 @@
         var esTokenBackend = /X-App-Token|No autorizado/i.test(detalle);
         var esRed = /failed to fetch|networkerror|load failed|ERR_|conexión|conexion/i.test(detalle);
         var _marca = _usarGroq ? 'Groq' : 'Gemini';
-        var hint = esTokenBackend
+        var hint = esSinSaldo
+          ? ' ⚠️ Google rechazó el pedido por falta de saldo (error 402, «pago requerido»): la cuenta de la API key de Gemini del servidor se quedó sin crédito o sin facturación. Entrá a https://aistudio.google.com → Facturación (Billing), cargá saldo o activá el pago, y volvé a probar.'
+          : esTokenBackend
           ? ' ⚠️ El backend está protegido con un token y este dispositivo no lo tiene (o no coincide). Cargá en Config → 🔒 Token del backend el MISMO valor que la variable APP_API_TOKEN de Railway, y guardá (se sincroniza a todos los dispositivos). Si no querés protección, borrá APP_API_TOKEN en Railway.'
           : esGroqSinKey
           ? ' ⚠️ El asistente está en modo Groq pero falta la variable GROQ_API_KEY en Railway → Variables. Sacá una key gratis en https://console.groq.com/keys y cargala ahí. (O cambiá el cerebro a Gemini en Config → Asistente.)'
