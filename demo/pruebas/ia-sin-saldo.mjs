@@ -1,6 +1,6 @@
 // La app (index.html): cuando Google responde 402 «pago requerido» (la cuenta de la API key se quedó sin
 // crédito) la lectura de PDF con IA NO reintenta con los otros modelos —falla igual con cualquiera— y le
-// dice al usuario qué pasó y dónde arreglarlo. Antes (v601) probaba los cuatro modelos, esperando 3-4 s
+// dice al usuario qué pasó y dónde arreglarlo. Antes (v608) probaba los cuatro modelos, esperando 3-4 s
 // entre uno y otro, y terminaba con un «Error 402» sin explicación; además la lista de lectura tenía el
 // mismo modelo dos veces. Corre contra la demo (base en memoria) con `_geminiProxy` simulado.
 // Uso: node demo/pruebas/ia-sin-saldo.mjs    (ver README: hace falta bajar-cdn.sh antes)
