@@ -125,6 +125,32 @@ ok('H1 la raíz (sin auth) dice qué modelo de IA usa el backend', raiz.ia && ra
 ok('H2 y cuánto piensa', raiz.ia && raiz.ia.razonamiento === 'nivel minimal', JSON.stringify(raiz.ia));
 ok('H3 no filtra nada secreto', !/AIza|key|token|secret/i.test(JSON.stringify(raiz)), JSON.stringify(raiz));
 
+// ═════════ I: el log de Railway dice POR QUÉ falló Google (un «error 402» solo no explica nada) ═════════
+// Es lo que permitió ver que la IA llevaba una semana entera fallando por falta de saldo: el log sólo
+// decía «error 402» y había que adivinar si era la cuenta, la cuota o el modelo.
+const pedirConLog = async (cuerpo) => {
+  const lineas = [];
+  const logOrig = console.log;
+  console.log = (...a) => { lineas.push(a.join(' ')); };
+  try { await pedir(cuerpo); } finally { console.log = logOrig; }
+  return lineas.filter(l => /^\[gemini\]/.test(l));
+};
+respuesta = () => ({ ok: false, status: 402, body: { error: { code: 402, message: 'Your prepayment credits are depleted. Please go to AI Studio to manage your project and billing.' } } });
+const logSaldo = await pedirConLog({ model: 'gemini-3.6-flash', body: body1() });
+ok('I1 un error de Google deja en el log el estado Y el motivo', logSaldo.length === 1 && /error 402/.test(logSaldo[0]) && /prepayment credits are depleted/.test(logSaldo[0]), logSaldo.join(' | '));
+respuesta = () => ({ ok: false, status: 400, body: { error: { code: 400, message: 'API key not valid (AIzaSyA1234567890abcdefghijklmnopqrstuv). Pasame key=AIzaSyA1234567890abcdefghijklmnopqrstuv&x=1' } } });
+const logKey = await pedirConLog({ model: 'gemini-3.6-flash', body: body1() });
+ok('I2 nunca escribe una API key en el log', logKey.length === 1 && !/AIza/.test(logKey[0]) && /\[key\]/.test(logKey[0]), logKey.join(' | '));
+respuesta = () => ({ ok: false, status: 503, body: { error: { message: 'x'.repeat(900) + '\nsegunda línea' } } });
+const logLargo = await pedirConLog({ model: 'gemini-3.6-flash', body: body1() });
+ok('I3 el motivo se recorta (no inunda el log) y va en una sola línea', logLargo.length === 1 && logLargo[0].length < 420 && !/\n/.test(logLargo[0]), String(logLargo[0] && logLargo[0].length));
+respuesta = () => ({ ok: false, status: 500, body: {} });
+const logSinTexto = await pedirConLog({ model: 'gemini-3.6-flash', body: body1() });
+ok('I4 sin motivo de Google el log queda como antes', logSinTexto.length === 1 && /error 500$/.test(logSinTexto[0]), logSinTexto.join(' | '));
+respuesta = () => ({ ok: true, status: 200, body: { candidates: [{ content: { parts: [{ text: '{"ok":1}' }] } }] } });
+const logOk = await pedirConLog({ model: 'gemini-3.6-flash', body: body1() });
+ok('I5 un pedido que anda se loguea como siempre (ok, sin motivo)', logOk.length === 1 && / ok$/.test(logOk[0]), logOk.join(' | '));
+
 // ═════════ G: los asistentes que viven en el backend (WhatsApp y mail) ═════════
 const srv = await import('fs');
 const fuente = srv.readFileSync(path.join(ROOT, 'functions/server.js'), 'utf8');

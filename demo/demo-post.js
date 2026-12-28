@@ -82,8 +82,10 @@ window.addEventListener('load', function () {
     // Lectura con IA (facturas, presupuestos, vencimientos, notas de crédito): sin backend no hay IA. Se avisa de entrada, en vez de dejar
     // 12 segundos de «Reintentando con gemini-2.5-flash…» y terminar en «Gemini está saturado».
     var avisoIA = function () { alert('Leer con IA: ' + NO_DISP + '\n\nEn la versión real subís el PDF o la foto y el sistema completa los datos solo.'); };
+    // (Se guardan las originales en __demoOrig sólo para que las pruebas de demo/pruebas puedan ejercitar su lógica real con la IA simulada.)
+    window.__demoOrig = window.__demoOrig || {};
     ['abrirLeerPresup', 'abrirLeerFacturaPDF', 'procesarVencimientoPDF', '_ncLeerPDF'].forEach(function (n) {
-        if (typeof window[n] === 'function') window[n] = avisoIA;
+        if (typeof window[n] === 'function') { window.__demoOrig[n] = window[n]; window[n] = avisoIA; }
     });
     var _sinIA = function () { return Promise.resolve(new Response(JSON.stringify({ error: { message: NO_DISP } }), { status: 403, headers: { 'Content-Type': 'application/json' } })); };
     if (typeof window._geminiProxy === 'function') window._geminiProxy = _sinIA;

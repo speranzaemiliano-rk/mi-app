@@ -77,6 +77,16 @@ function _iaPensarTxt(p) {
 }
 // ¿El error de Gemini es por el campo del pensamiento? Entonces se reintenta sin él:
 // lento es mejor que roto (y pasa si Google le cambia el nombre al campo).
+// El motivo que dio Google, para el log de Railway: sin esto un «error 402» (o 429, o 503) no dice
+// POR QUÉ falló, y hay que adivinar si es la cuenta, la cuota o el modelo. Una línea, sin saltos,
+// 200 caracteres como mucho y SIN ninguna API key (por si Google la repitiera en el texto).
+function _iaMsgLog(data) {
+    var m = data && data.error && (data.error.message || (typeof data.error === 'string' ? data.error : ''));
+    if (!m) return '';
+    m = String(m).replace(/AIza[0-9A-Za-z_\-]{20,}/g, '[key]').replace(/key=[^&\s"']+/gi, 'key=[key]').replace(/\s+/g, ' ').trim();
+    return m ? ' · «' + m.slice(0, 200) + '»' : '';
+}
+
 function _iaEsErrorDePensar(data) {
     const msg = (data && data.error && data.error.message) || '';
     return /thinking|thinking_?level|thinking_?budget|unknown name/i.test(msg);
@@ -2183,7 +2193,7 @@ app.post('/gemini', async (req, res) => {
             data = await resp.json().catch(function() { return {}; });
         }
         var ms = Date.now() - t0;
-        console.log('[gemini] ' + model + ' · ' + pensar + ' · ' + ms + ' ms · ' + (resp.ok ? 'ok' : ('error ' + resp.status)));
+        console.log('[gemini] ' + model + ' · ' + pensar + ' · ' + ms + ' ms · ' + (resp.ok ? 'ok' : ('error ' + resp.status + _iaMsgLog(data))));
         // Datos para medir sin tocar la respuesta de Gemini (la app lee `candidates`).
         res.set('X-Gemini-Modelo', model);
         res.set('X-Gemini-Ms', String(ms));
