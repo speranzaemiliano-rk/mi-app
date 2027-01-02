@@ -173,11 +173,16 @@ function _parseServiceAccount(str) {
 
 const app  = express();
 
+// Express 4 no atrapa los errores de un handler async: sin esto, un pedido mal formado
+// (ej. {"model":{"toString":null}}) tira un rechazo sin atrapar y Node 22 BAJA el proceso.
+process.on('unhandledRejection', function(e) {
+    console.error('[proceso] promesa rechazada sin atrapar:', (e && e.message) || e);
+});
+
 // CORS: por defecto abierto (compat con lo de antes). Si se define ALLOWED_ORIGINS
 // (lista separada por comas) en el entorno, se restringe a esos orígenes.
 const _allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map(function(s){ return s.trim(); }).filter(Boolean);
 app.use(cors({ origin: _allowedOrigins.length ? _allowedOrigins : true }));
-app.use(express.json({ limit: '20mb' }));
 
 // Marca (white-label): configurable por variables de entorno, con RK por defecto.
 // Para otro cliente, seteá BRAND_NOMBRE / BRAND_ASISTENTE / BRAND_ALERTAS en Railway.
@@ -185,7 +190,32 @@ const BRAND_NOMBRE    = process.env.BRAND_NOMBRE    || 'RK · Gestión Multiempr
 const BRAND_ASISTENTE = process.env.BRAND_ASISTENTE || 'Asistente RK';
 const BRAND_ALERTAS   = process.env.BRAND_ALERTAS   || 'RK Alertas';
 
-// Autenticación por token compartido (X-App-Token / ?token=).
+// Rate limiting básico en memoria (sin dependencias): límite generoso por IP para
+// frenar abuso/DoS sin molestar el uso normal. Configurable con RATE_LIMIT_MAX y
+// RATE_LIMIT_WINDOW_MS. Va antes de autenticar: los 401 también cuentan.
+const _RL_MAX    = parseInt(process.env.RATE_LIMIT_MAX || '240', 10);        // req por ventana
+const _RL_WINDOW = parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000', 10); // 60s por defecto
+const _rlHits = new Map(); // ip -> { count, reset }
+app.use(function(req, res, next) {
+    var ip = (req.get('x-real-ip') || req.get('x-forwarded-for') || req.ip || 'desconocida').split(',')[0].trim();
+    var ahora = Date.now();
+    var e = _rlHits.get(ip);
+    if (!e || ahora > e.reset) { e = { count: 0, reset: ahora + _RL_WINDOW }; _rlHits.set(ip, e); }
+    e.count++;
+    if (e.count > _RL_MAX) {
+        res.set('Retry-After', String(Math.ceil((e.reset - ahora) / 1000)));
+        return res.status(429).json({ error: 'Demasiadas solicitudes. Esperá un momento y reintentá.' });
+    }
+    next();
+});
+// Limpieza periódica del mapa de rate limiting (evita crecer sin límite)
+var _rlCleanup = setInterval(function() {
+    var ahora = Date.now();
+    _rlHits.forEach(function(v, k) { if (ahora > v.reset) _rlHits.delete(k); });
+}, 5 * 60 * 1000);
+if (_rlCleanup.unref) _rlCleanup.unref();
+
+// Autenticación por token compartido (X-App-Token).
 // Modo compatibilidad: mientras no se defina APP_API_TOKEN en el entorno, el
 // backend sigue aceptando pedidos sin autenticar (como hasta ahora), pero avisa
 // en el log en cada request para que no pase desapercibido antes de producción.
@@ -264,9 +294,11 @@ app.use(function(req, res, next) {
     if (req._obraOk) return next();                  // ya lo autenticó el bloque de arriba
     if (_RUTAS_SIN_TOKEN.indexOf(req.path) !== -1) return next();
     const esperado = process.env.APP_API_TOKEN;
-    // 1) Token compartido (X-App-Token / ?token=): camino rápido y retrocompatible.
-    const recibido = req.get('X-App-Token') || req.query.token;
-    if (esperado && recibido && _tokenIgual(recibido, esperado)) return next();
+    // 1) Token compartido (X-App-Token): camino rápido y retrocompatible.
+    const recibido = req.get('X-App-Token');   // ya no se acepta ?token= (quedaba en los logs)
+    // Con Firebase Admin configurado NO se acepta: lo tuvieron guardado todos los equipos y las copias de la base,
+    // y no dice quién llama. Queda sólo para instalaciones sin Firebase Admin.
+    if (!admin.apps.length && esperado && recibido && _tokenIgual(recibido, esperado)) return next();
     // 2) Sesión de Firebase: si el usuario está logueado en la app y manda un idToken válido
     //    (Authorization: Bearer <idToken>), lo aceptamos como autenticación. Así la app no
     //    depende de que el token compartido coincida — alcanza con estar logueado.
@@ -274,7 +306,12 @@ app.use(function(req, res, next) {
     const m = authHeader.match(/^Bearer\s+(.+)$/i);
     if (m && m[1] && admin && admin.apps && admin.apps.length) {
         admin.auth().verifyIdToken(m[1])
-            .then(function() { next(); })
+            .then(function(dec) { return admin.database().ref('roles/' + dec.uid).once('value'); })
+            .then(function(snap) {
+                // Tener cuenta no alcanza: hace falta un rol. A quien le sacaron el acceso se le corta también acá.
+                if (ROLES_VALIDOS.indexOf(snap.val()) === -1) return res.status(403).json({ error: 'Tu cuenta no tiene permiso para usar el sistema.' });
+                next();
+            })
             .catch(function() {
                 if (!esperado && !_AUTH_ESTRICTA) return next(); // sin token compartido → modo compat (salvo estricto)
                 return res.status(401).json({ error: 'No autorizado. Falta o es inválido el header X-App-Token.' });
@@ -297,31 +334,11 @@ function _tokenIgual(a, b) {
     return crypto.timingSafeEqual(ba, bb);
 }
 
-// Rate limiting básico en memoria (sin dependencias): límite generoso por IP para
-// frenar abuso/DoS sin molestar el uso normal. Configurable con RATE_LIMIT_MAX y
-// RATE_LIMIT_WINDOW_MS. El webhook de WhatsApp queda exento (lo llama Meta).
-const _RL_MAX    = parseInt(process.env.RATE_LIMIT_MAX || '240', 10);        // req por ventana
-const _RL_WINDOW = parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000', 10); // 60s por defecto
-const _rlHits = new Map(); // ip -> { count, reset }
-app.use(function(req, res, next) {
-    if (req.path === '/whatsapp/webhook') return next();
-    var ip = (req.get('x-forwarded-for') || req.ip || 'desconocida').split(',')[0].trim();
-    var ahora = Date.now();
-    var e = _rlHits.get(ip);
-    if (!e || ahora > e.reset) { e = { count: 0, reset: ahora + _RL_WINDOW }; _rlHits.set(ip, e); }
-    e.count++;
-    if (e.count > _RL_MAX) {
-        res.set('Retry-After', String(Math.ceil((e.reset - ahora) / 1000)));
-        return res.status(429).json({ error: 'Demasiadas solicitudes. Esperá un momento y reintentá.' });
-    }
-    next();
-});
-// Limpieza periódica del mapa de rate limiting (evita crecer sin límite)
-var _rlCleanup = setInterval(function() {
-    var ahora = Date.now();
-    _rlHits.forEach(function(v, k) { if (ahora > v.reset) _rlHits.delete(k); });
-}, 5 * 60 * 1000);
-if (_rlCleanup.unref) _rlCleanup.unref();
+// El cuerpo se lee recién ACÁ, con el pedido ya autenticado: antes cualquiera podía hacer
+// que el servidor leyera y parseara 20 MB por pedido sin credenciales. El webhook (público)
+// va con un tope chico y guarda el cuerpo crudo para verificar la firma de Meta.
+app.use('/whatsapp/webhook', express.json({ limit: '256kb', verify: function(req, _res, buf) { req.rawBody = buf; } }));
+app.use(express.json({ limit: '20mb' }));
 
 // Variables de entorno:
 //   AFIP_CUIT       → tu CUIT sin guiones
@@ -402,7 +419,7 @@ app.get('/', (req, res) => res.json({
 // Diagnóstico de Firebase Admin (protegido por el token). NO devuelve secretos:
 // solo qué variables están presentes, el método usado, si el private key tiene la
 // forma correcta, y el mensaje de error de init si hubo. Para depurar el service account.
-app.get('/diag/firebase', (req, res) => {
+app.get('/diag/firebase', soloOperador, (req, res) => {
     res.json({
         inicializado: admin.apps.length > 0,
         metodo: _fbInit.metodo,
@@ -937,7 +954,7 @@ app.get('/afip/robot/login-test', async (req, res) => {
 
 // Diagnóstico: abrí esta URL en el navegador para ver qué puntos de venta
 // tenés habilitados y si la conexión con ARCA funciona.
-app.get('/diag', async (req, res) => {
+app.get('/diag', soloOperador, async (req, res) => {
     const env  = process.env.AFIP_ENV || 'testing';
     const cuit = process.env.AFIP_CUIT || '(no configurado)';
     const out  = {
@@ -970,7 +987,7 @@ app.get('/diag', async (req, res) => {
 
 // Verifica el último comprobante emitido para un punto de venta y tipo
 // GET /afip/ultimo?ptoVta=3&tipoComp=1
-app.get('/afip/ultimo', async (req, res) => {
+app.get('/afip/ultimo', soloOperador, async (req, res) => {
     try {
         const afip    = crearAfip();
         const ptoVta  = parseInt(req.query.ptoVta)  || 1;
@@ -1123,7 +1140,7 @@ async function belvoFetch(path, opts) {
 }
 
 // Diagnóstico: confirma que las credenciales están cargadas.
-app.get('/belvo/diag', (req, res) => {
+app.get('/belvo/diag', soloOperador, (req, res) => {
     try {
         belvoCreds();
         res.json({ ok: true, env: (process.env.BELVO_ENV || 'sandbox'), base: belvoBase() });
@@ -1235,7 +1252,7 @@ async function prometeoFetch(path, opts) {
 }
 
 // Diagnóstico
-app.get('/prometeo/diag', (req, res) => {
+app.get('/prometeo/diag', soloOperador, (req, res) => {
     try {
         prometeoApiKey();
         res.json({ ok: true, env: (process.env.PROMETEO_ENV || 'sandbox'), base: prometeoBase() });
@@ -1245,7 +1262,7 @@ app.get('/prometeo/diag', (req, res) => {
 });
 
 // Lista de bancos disponibles
-app.get('/prometeo/providers', async (req, res) => {
+app.get('/prometeo/providers', soloOperador, async (req, res) => {
     try {
         var data = await prometeoFetch('/provider/');
         res.json(data);
@@ -1316,7 +1333,7 @@ app.get('/prometeo/movements', async (req, res) => {
 });
 
 // Cierra la sesión del banco. GET /prometeo/logout?key=<session>
-app.get('/prometeo/logout', async (req, res) => {
+app.get('/prometeo/logout', soloOperador, async (req, res) => {
     try {
         var key = req.query.key;
         if (!key) return res.status(400).json({ error: 'Falta el parámetro key.' });
@@ -1398,7 +1415,7 @@ async function whatsappGenerarRespuesta(textoUsuario) {
 }
 
 // Diagnóstico: confirma qué credenciales están cargadas.
-app.get('/whatsapp/diag', (req, res) => {
+app.get('/whatsapp/diag', soloOperador, (req, res) => {
     const tokenCargado       = !!process.env.WHATSAPP_TOKEN;
     const phoneIdCargado     = !!process.env.WHATSAPP_PHONE_NUMBER_ID;
     const verifyTokenCargado = !!process.env.WHATSAPP_VERIFY_TOKEN;
@@ -1424,7 +1441,14 @@ app.get('/whatsapp/webhook', (req, res) => {
 // Recibe los mensajes entrantes de WhatsApp y responde con Gemini.
 // Se responde 200 enseguida (Meta reintenta si no recibe respuesta rápido) y se
 // procesa/envía la respuesta después, sin bloquear el webhook.
+// La ruta es pública: sin credenciales de WhatsApp no hace nada (antes igual llamaba a Gemini
+// y gastaba la key), y con credenciales exige la firma de Meta (X-Hub-Signature-256, que se
+// calcula con el App Secret: variable WHATSAPP_APP_SECRET).
 app.post('/whatsapp/webhook', (req, res) => {
+    const secreto = process.env.WHATSAPP_APP_SECRET;
+    if (!process.env.WHATSAPP_TOKEN || !process.env.WHATSAPP_PHONE_NUMBER_ID || !secreto) return res.sendStatus(404);
+    const firma = 'sha256=' + crypto.createHmac('sha256', secreto).update(req.rawBody || '').digest('hex');
+    if (!_tokenIgual(req.get('X-Hub-Signature-256') || '', firma)) return res.sendStatus(403);
     res.sendStatus(200);
     (async () => {
         try {
@@ -1506,6 +1530,28 @@ async function mailGenerarRespuesta(asunto, cuerpo) {
     }
 }
 
+const MAIL_MAX_BYTES      = 5 * 1024 * 1024;
+const MAIL_MAX_POR_VUELTA = 10;
+
+// El «De:» se puede falsificar. Gmail agrega arriba de todo su propio Authentication-Results;
+// sólo vale ESE (el primero, de mx.google.com): los de más abajo los puede escribir el que manda.
+function _mailAutenticado(parsed, from) {
+    const ar = (parsed.headerLines || []).find(function(h) { return h.key === 'authentication-results'; });
+    const txt = ar ? String(ar.line).replace(/\s+/g, ' ').toLowerCase() : '';
+    if (!/^authentication-results: ?mx\.google\.com;/.test(txt)) return false;
+    if (/\bdmarc=pass\b/.test(txt)) return true;
+    if (/\bdmarc=fail\b/.test(txt)) return false;
+    const dom = '@' + from.split('@').pop();
+    return txt.split(';').some(function(p) {
+        const m = p.match(/^ ?(dkim|spf)=pass\b.*?(?:header\.i|smtp\.mailfrom)=([^\s;]+)/);
+        return !!m && ('@' + m[2].split('@').pop()) === dom;
+    });
+}
+function _mailAutomatico(parsed) {
+    const v = function(k) { const h = parsed.headers && parsed.headers.get(k); return String((h && h.value) || h || '').toLowerCase(); };
+    return (v('auto-submitted') && v('auto-submitted') !== 'no') || /^(bulk|junk|list|auto_reply)$/.test(v('precedence'));
+}
+
 let _mailBotCorriendo = false;
 let _mailPaso = '';        // en qué paso iba la última revisión (para el log de errores)
 let _mailUltimoError = null; // { fecha, detalle, veces } — lo muestra /mail/diag
@@ -1539,11 +1585,22 @@ async function mailBotRevisar() {
             // fetch está abierto — hacerlo adentro del loop lo cuelga.
             _mailPaso = 'leer los mails sin leer';
             const pendientes = [];
-            for await (const msg of client.fetch({ seen: false }, { uid: true, source: true })) {
-                pendientes.push({ uid: msg.uid, source: msg.source });
+            // Primero sólo remitente y tamaño: el cuerpo se baja DESPUÉS de saber que es de un
+            // autorizado. Antes se cargaban en memoria todos los mails sin leer, enteros, de
+            // cualquiera: con unos pocos adjuntos grandes se caía el backend.
+            for await (const msg of client.fetch({ seen: false }, { uid: true, envelope: true, size: true })) {
+                pendientes.push({ uid: msg.uid, size: msg.size || 0, envelope: msg.envelope });
             }
             for (const msg of pendientes) {
+                const de = msg.envelope && msg.envelope.from && msg.envelope.from[0];
+                const deMail = String((de && de.address) || '').toLowerCase();
+                if (!deMail || deMail === user.toLowerCase() || msg.size > MAIL_MAX_BYTES ||
+                    (permitidos.length && permitidos.indexOf(deMail) === -1)) continue;   // queda sin leer, para una persona
+                if (respondidos >= MAIL_MAX_POR_VUELTA) break;
                 procesados++;
+                _mailPaso = 'bajar un mail';
+                const entero = await client.fetchOne(String(msg.uid), { source: true }, { uid: true });
+                msg.source = entero && entero.source;
                 let parsed;
                 try { parsed = await simpleParser(msg.source); } catch (_) { parsed = null; }
                 _mailPaso = 'marcar un mail como leído';
@@ -1553,6 +1610,8 @@ async function mailBotRevisar() {
                 const from = (parsed.from && parsed.from.value && parsed.from.value[0] && parsed.from.value[0].address || '').toLowerCase();
                 if (!from || from === user.toLowerCase()) continue;               // evitar loops con uno mismo
                 if (permitidos.length && permitidos.indexOf(from) === -1) continue; // no autorizado: ignorar
+                if (!_mailAutenticado(parsed, from)) { console.warn('[MailBot] mail ignorado: el remitente no pasó DMARC/DKIM/SPF.'); continue; }
+                if (_mailAutomatico(parsed)) continue;                            // respuesta automática: no contestar (loop)
 
                 const asunto = parsed.subject || '';
                 const cuerpo = parsed.text || (parsed.html ? String(parsed.html).replace(/<[^>]+>/g, ' ') : '');
@@ -1584,7 +1643,7 @@ async function mailBotRevisar() {
 }
 
 // Diagnóstico
-app.get('/mail/diag', (req, res) => {
+app.get('/mail/diag', soloOperador, (req, res) => {
     res.json({
         ok: true,
         userCargado: !!process.env.MAIL_BOT_USER,
@@ -1618,7 +1677,7 @@ function detalleErrorMail(e) {
 }
 
 // Disparo manual (además del automático por intervalo).
-app.get('/mail/revisar', async (req, res) => {
+app.get('/mail/revisar', soloOperador, async (req, res) => {
     try {
         const r = await mailBotRevisar();
         res.json({ ok: true, ...r });
@@ -1723,7 +1782,7 @@ async function revisarVencimientos() {
 }
 
 // Disparo manual (además del automático diario).
-app.get('/vencimientos/revisar', async (req, res) => {
+app.get('/vencimientos/revisar', soloOperador, async (req, res) => {
     try {
         const r = await revisarVencimientos();
         res.json({ ok: true, ...r });
@@ -1966,7 +2025,7 @@ async function revisarAlquileres() {
 }
 
 // Disparo manual (además del automático diario).
-app.get('/alquileres/revisar', async (req, res) => {
+app.get('/alquileres/revisar', soloOperador, async (req, res) => {
     try {
         const r = await revisarAlquileres();
         res.json({ ok: true, ...r });
@@ -2019,7 +2078,7 @@ async function requireSuperadmin(req, res) {
         return null;
     }
     try {
-        var decoded = await admin.auth().verifyIdToken(m[1].trim());
+        var decoded = await admin.auth().verifyIdToken(m[1].trim(), true);
         var rolSnap = await admin.database().ref('roles/' + decoded.uid).once('value');
         if (rolSnap.val() !== 'superadmin') {
             res.status(403).json({ error: 'Solo un Super Administrador puede gestionar usuarios.' });
@@ -2035,41 +2094,36 @@ async function requireSuperadmin(req, res) {
 // Roles que pueden OPERAR (acciones sensibles: emitir ARCA, bancos, WhatsApp).
 // El asistente (/gemini, /ia/groq) NO usa esto: lo pueden usar todos los roles.
 const ROL_OPERADOR = ['superadmin', 'admin', 'editor'];
+const ROLES_VALIDOS = ['superadmin', 'admin', 'editor', 'lector', 'posesiones'];
 
 // Control de rol para endpoints sensibles. Devuelve un objeto (autorizado) o null (ya respondió el error).
-// - Camino de token compartido (X-App-Token válido): se confía y se permite.
-// - Camino de sesión Firebase (idToken): se verifica y se exige que el rol esté en rolesOk.
-// - Modo compatibilidad: si NO hay APP_API_TOKEN configurado ni forma de verificar idToken
-//   (falta service account), se permite igual que el middleware global —para no romper
-//   despliegues sin configurar— y se avisa en el log. Para ACTIVAR el control de rol de verdad,
-//   configurá FIREBASE_SERVICE_ACCOUNT_BASE64 (y opcionalmente APP_API_TOKEN) en Railway.
+// SIEMPRE exige la sesión de Firebase (idToken) y el rol en roles/<uid>. El token compartido NO alcanza:
+// está en global/config/appToken, que lo lee cualquier rol (incluido `lector`) y no dice quién llama.
+// Sin Firebase Admin rechaza (fail-closed), igual que requireSuperadmin.
 async function requireRol(req, res, rolesOk) {
-    var esperado = process.env.APP_API_TOKEN;
-    var recibido = req.get('X-App-Token') || req.query.token;
-    if (esperado && recibido && _tokenIgual(recibido, esperado)) return { via: 'token' };
-    var authHeader = req.get('Authorization') || '';
-    var m = authHeader.match(/^Bearer\s+(.+)$/i);
-    if (admin.apps.length && m) {
-        try {
-            var decoded = await admin.auth().verifyIdToken(m[1].trim());
-            var rol = (await admin.database().ref('roles/' + decoded.uid).once('value')).val();
-            if (rolesOk.indexOf(rol) === -1) {
-                res.status(403).json({ error: 'Tu rol (' + (rol || 'sin rol') + ') no puede realizar esta acción (requiere: ' + rolesOk.join(' / ') + ').' });
-                return null;
-            }
-            return { via: 'firebase', uid: decoded.uid, rol: rol };
-        } catch (e) {
-            res.status(401).json({ error: 'Sesión inválida o vencida. Iniciá sesión de nuevo.' });
-            return null;
-        }
-    }
-    // Sin token válido y sin idToken verificable.
-    if (esperado) {
-        res.status(401).json({ error: 'No autorizado. Falta token del backend o sesión válida.' });
+    if (!requireAdmin(res)) return null;
+    var m = (req.get('Authorization') || '').match(/^Bearer\s+(.+)$/i);
+    if (!m) {
+        res.status(401).json({ error: 'No autorizado. Falta la sesión: iniciá sesión de nuevo.' });
         return null;
     }
-    console.warn('[seguridad] requireRol en modo compatibilidad (sin APP_API_TOKEN ni idToken verificable) — ' + req.method + ' ' + req.path + '. Configurá FIREBASE_SERVICE_ACCOUNT_BASE64 para activar el control de rol.');
-    return { via: 'compat' };
+    try {
+        // true = verifica también que la cuenta no esté deshabilitada ni la sesión revocada.
+        var decoded = await admin.auth().verifyIdToken(m[1].trim(), true);
+        var rol = (await admin.database().ref('roles/' + decoded.uid).once('value')).val();
+        if (rolesOk.indexOf(rol) === -1) {
+            res.status(403).json({ error: 'Tu rol (' + (rol || 'sin rol') + ') no puede realizar esta acción (requiere: ' + rolesOk.join(' / ') + ').' });
+            return null;
+        }
+        return { via: 'firebase', uid: decoded.uid, rol: rol };
+    } catch (e) {
+        res.status(401).json({ error: 'Sesión inválida o vencida. Iniciá sesión de nuevo.' });
+        return null;
+    }
+}
+// Lo mismo como middleware de ruta: app.get('/x', soloOperador, handler).
+function soloOperador(req, res, next) {
+    requireRol(req, res, ROL_OPERADOR).then(function(ok) { if (ok) next(); }).catch(next);
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -2164,9 +2218,10 @@ app.post('/gemini', async (req, res) => {
     // GEMINI_MODEL (Railway) pisa el modelo que pida la app: sirve para apagar un
     // modelo con problemas sin publicar el sitio, pero OJO que entonces el selector
     // de Config → Modelo de Gemini no tiene efecto (/gemini/diag lo avisa).
-    var model = String(process.env.GEMINI_MODEL || '').trim() || req.body.model || IA_MODELO_LECTURA;
-    var geminiBody = req.body.body;
-    if (!geminiBody) return res.status(400).json({ error: 'Falta body con el request de Gemini.' });
+    var model = String(process.env.GEMINI_MODEL || '').trim() || (req.body && req.body.model) || IA_MODELO_LECTURA;
+    if (typeof model !== 'string' || model.length > 100) return res.status(400).json({ error: 'Modelo inválido.' });
+    var geminiBody = req.body && req.body.body;
+    if (!geminiBody || typeof geminiBody !== 'object') return res.status(400).json({ error: 'Falta body con el request de Gemini.' });
     // Cuánto piensa antes de contestar. Es lo que más tarda, y leer un dato escrito
     // en un papel no lo necesita. Se ajusta ACÁ además de en el navegador para que
     // también valga para una versión vieja de la app guardada en la caché del celu.
@@ -2284,6 +2339,7 @@ app.post('/usuarios/crear', async (req, res) => {
         var b = req.body || {};
         if (!b.email || !b.password) return res.status(400).json({ error: 'Faltan email y/o password.' });
         if (b.password.length < 6) return res.status(400).json({ error: 'La contraseña debe tener al menos 6 caracteres.' });
+        if (b.rol && ROLES_VALIDOS.indexOf(b.rol) === -1) return res.status(400).json({ error: 'Rol inválido.' });
         var user = await admin.auth().createUser({
             email: b.email,
             password: b.password,
@@ -2304,8 +2360,9 @@ app.post('/usuarios/eliminar', async (req, res) => {
     try {
         var b = req.body || {};
         if (!b.uid) return res.status(400).json({ error: 'Falta uid.' });
-        await admin.auth().deleteUser(b.uid);
+        // Primero el rol: corta el acceso a los datos aunque después falle algo.
         await admin.database().ref('roles/' + b.uid).remove();
+        await admin.auth().deleteUser(b.uid).catch(function(e) { if (e.code !== 'auth/user-not-found') throw e; });
         await admin.database().ref('usuarios/' + b.uid).remove();
         res.json({ ok: true });
     } catch (e) {
@@ -2373,6 +2430,9 @@ app.get('/final-obra/diag', function(req, res) {
 // Avisarle a alguien que le quedaron pendientes. Usa el mismo SMTP que las
 // alertas de vencimientos, así no hay una casilla más que configurar.
 app.post('/final-obra/avisar', async (req, res) => {
+    // Manda mails a cualquier destinatario desde la casilla de RK: o es una cuenta del tablero,
+    // o un rol que puede operar. Con el token compartido o un `lector` no alcanza.
+    if (!req._obraOk && !(await requireRol(req, res, ROL_OPERADOR))) return;
     // Primero lo que mandó el cliente: si el pedido está mal, decirle QUÉ está
     // mal, en vez de un "falta configurar el servidor" que no lo ayuda en nada.
     var b = req.body || {};
@@ -2414,6 +2474,33 @@ app.post('/final-obra/avisar', async (req, res) => {
         res.status(502).json({ error: 'No se pudo mandar el mail: ' + (e && e.message ? e.message : e) });
     }
 });
+
+// ── Rol dentro de la sesión (custom claim `rol`) ──────────────────────────────
+// Firebase Storage no puede leer `roles` de la base: sólo ve lo que trae la sesión. Acá se copia el rol a la
+// cuenta cada vez que cambia, para que las reglas de Storage puedan pedirlo.
+function _copiarRolASesion(uid, rol) {
+    return admin.auth().getUser(uid).then(function(u) {
+        var claims = Object.assign({}, u.customClaims || {});
+        if ((claims.rol || null) === (rol || null)) return;
+        if (rol) claims.rol = rol; else delete claims.rol;
+        return admin.auth().setCustomUserClaims(uid, claims).then(function() {
+            if (!rol) return admin.auth().revokeRefreshTokens(uid);   // le sacaron el acceso: se cierra su sesión
+        });
+    }).catch(function(e) { if (e.code !== 'auth/user-not-found') console.warn('[roles] no se pudo copiar un rol a la sesión:', e.code || e.message); });
+}
+if (admin.apps.length && process.env.SINCRONIZAR_ROLES !== 'false') {
+    var _refRoles = admin.database().ref('roles');
+    var _rolValido = function(s) { return ROLES_VALIDOS.indexOf(s.val()) !== -1 ? s.val() : null; };
+    var _rolError = function(e) { console.warn('[roles] no se pueden seguir los cambios de rol:', e && e.message); };
+    _refRoles.on('child_added',   function(s) { _copiarRolASesion(s.key, _rolValido(s)); }, _rolError);
+    _refRoles.on('child_changed', function(s) { _copiarRolASesion(s.key, _rolValido(s)); }, _rolError);
+    _refRoles.on('child_removed', function(s) { _copiarRolASesion(s.key, null); }, _rolError);
+    // Al arrancar: a quien le sacaron el rol mientras el servidor estaba apagado.
+    Promise.all([_refRoles.once('value'), admin.auth().listUsers(1000)]).then(function(r) {
+        var roles = r[0].val() || {};
+        r[1].users.forEach(function(u) { if ((u.customClaims || {}).rol && ROLES_VALIDOS.indexOf(roles[u.uid]) === -1) _copiarRolASesion(u.uid, null); });
+    }).catch(_rolError);
+}
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`RK Backend (AFIP + Belvo + Prometeo + WhatsApp + MailBot) corriendo en puerto ${PORT}`));
